@@ -1,15 +1,7 @@
-# Binaries
-bin/
-/engine-stem-cli
+/target/
+/bin/
+/.tmp/
+/.cache/
+/.codegraph/
+/.pi-subagents/
 
-# Temp & build artifacts
-.tmp/
-/.workspaces/
-.venv/
-.codegraph
-.codegraph/
-*.out
-*.prof
-
-# OS / Editor files
-.DS_Store

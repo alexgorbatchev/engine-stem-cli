@@ -1,7 +1,7 @@
 > [!WARNING]
-> This public repository does not include Engine DJ encryption keys, proprietary Engine DJ source code, or Engine DJ application binaries. Encryption keys are extracted at runtime from your own local Engine DJ installation. Test fixtures use synthetic key values.
+> This repository does not include Engine DJ encryption keys, proprietary Engine DJ source code, or Engine DJ application binaries. The encryption key is extracted at run time from your own local Engine DJ installation. Test fixtures use synthetic key values.
 
-`engine-stem-cli` helps DJs inspect Engine DJ stem containers, decrypt them to multichannel M4A, and extract individual stereo parts.
+`engine-stem-cli` helps DJs inspect Engine DJ stem containers, decrypt them to multichannel M4A, extract individual stereo parts, and repackage prepared audio.
 
 # What It Does
 
@@ -18,16 +18,17 @@
 
 # How it Really Works
 
-- Encryption and decryption read the key initializer from a local Engine DJ Mach-O application binary with an ARM64 slice. Unsupported layouts return an error. Set `ENGINE_DJ_APP_PATH` to select a binary outside the default macOS installation paths, including when running on Linux or Intel macOS.
+- Encryption and decryption recover the key at run time from a local Engine DJ Mach-O application binary with an ARM64 slice, by evaluating its key initializer (verified against Engine DJ Desktop 5.1.0). Unknown or ambiguous layouts return an error that names the supported versions. Set `ENGINE_DJ_APP_PATH` to select a binary outside the default macOS installation paths, including when running on Linux or Intel macOS.
 - Extraction assigns channels 0–1 to vocals, 2–3 to drums, 4–5 to bass, and 6–7 to other. It overwrites existing extracted files.
 - Encrypted extraction creates and removes a temporary decrypted file, including with `--dry-run`; that option only skips FFmpeg execution.
-- `AGENT=1` selects compact status and metadata output. Progress and results share stdout; verbose subprocess diagnostics can also appear on stderr. Failures exit with status 1.
+- `AGENT=1` selects compact status and metadata output. Progress and results share stdout; verbose subprocess diagnostics can also appear on stderr. Failures exit with status 1, and cancellation exits with status 130.
+- Conversions replace the output atomically, preserve the source and any existing output on error or cancellation, and reject an input that aliases the output. Text output folds the home directory to `~`.
 - Source separation is unfinished. `generate` currently encrypts its input without separating audio or applying `--bitrate`; use `encrypt` with prepared multichannel M4A audio.
-- Linux archives target Ubuntu 24.04. macOS archives are unsigned.
+- The last Go revision is preserved on the `go-legacy` branch.
 
 # Installation
 
-Download the archive for your platform from the [latest release](https://github.com/alexgorbatchev/engine-stem-cli/releases/latest), replacing `vX.Y.Z` with its tag.
+Download the archive for your platform from the [latest release](https://github.com/alexgorbatchev/engine-stem-cli/releases/latest), replacing `vX.Y.Z` with its tag, and put the `engine-stem-cli` executable on `PATH`. Releases cover Linux, macOS, and Windows on amd64 and arm64, with SHA-256 checksums.
 
 ```bash
 # macOS (Apple Silicon)
@@ -39,6 +40,8 @@ curl -fL https://github.com/alexgorbatchev/engine-stem-cli/releases/download/vX.
 
 - [Engine DJ Desktop](https://enginedj.com/): Required for encryption and decryption, including encrypted extraction. Default binary locations are inside `/Applications/Engine DJ.app/Contents/MacOS/`.
 - [FFmpeg](https://ffmpeg.org/download.html): Required for `extract`; make `ffmpeg` available on `PATH`.
+
+Contributor build instructions are in [AGENTS.md](AGENTS.md).
 
 # Quick Start
 
@@ -52,10 +55,10 @@ engine-stem-cli extract track.stems -o ./stems-output
 engine-stem-cli --version
 ```
 
-Sample Output (`--version` for release `v1.0.0`):
+Sample output (`--version`):
 
 ```text
-v1.0.0
+v1.1.0
 ```
 
 # Options & Flags
@@ -84,7 +87,7 @@ v1.0.0
 
 | Flag | Short | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `--output-dir <path>` | `-o` | `""` | Override positional directory; otherwise `<input-basename>-stems` in working directory |
+| `--output-dir <path>` | `-o` | `""` | Override positional directory; otherwise `<input-basename>-stems` in the working directory |
 | `--format <format>` | — | `wav` | Write `wav` or `m4a` tracks |
 | `--dry-run` | — | `false` | Print FFmpeg invocation after input inspection and any decryption |
 
@@ -93,7 +96,7 @@ v1.0.0
 | Flag | Short | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `--output <path>` | `-o` | `""` | Override positional output; otherwise replace input extension with `.stems` |
-| `--model <path>` | `-m` | `""` | Open ONNX model; requires ONNX Runtime 1.28.0 shared library; inference is unfinished |
+| `--model <path>` | `-m` | `""` | Open ONNX model; inference is unfinished |
 | `--bitrate <rate>` | `-b` | `640k` | Accepted but not applied |
 | `--force` | `-f` | `false` | Overwrite output |
 | `--dry-run` | — | `false` | Print intended pipeline without execution |
