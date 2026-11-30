@@ -206,6 +206,79 @@ fn key_extraction_round_trips_through_the_synthetic_binary() {
 }
 
 #[test]
+fn later_layout_subtract_initializer_extracts_the_same_key() {
+    // The newer Engine DJ layout (byte - const) must recover the same key as the
+    // older XOR layout for the same synthetic key, and stay distinct per key.
+    let xor = Cipher::from_binary_data(&testfixture::engine_binary(KEY)).unwrap();
+    let sub = Cipher::from_binary_data(&testfixture::engine_binary_subtract(KEY)).unwrap();
+    let probe = b"round-trip probe";
+    assert_eq!(
+        sub.decrypt_sample(&xor.encrypt_sample(probe)).unwrap(),
+        probe,
+        "both layouts must extract the same key bytes"
+    );
+    let other =
+        Cipher::from_binary_data(&testfixture::engine_binary_subtract(b"different-key456")).unwrap();
+    assert!(other.decrypt_sample(&sub.encrypt_sample(probe)).is_err());
+}
+
+#[test]
+fn near_miss_later_layouts_are_refused() {
+    use engine_stems::APP_PATH_VARIABLE;
+    let valid = testfixture::engine_binary_subtract(KEY);
+    // Baseline extracts.
+    assert!(Cipher::from_binary_data(&valid).is_ok());
+
+    type Mutation = fn(&mut Vec<u8>);
+    // Each mutation breaks a required property of the initializer; all must fail closed.
+    let near_misses: &[(&str, Mutation)] = &[
+        // Drop the final STRB WZR terminator (overwrite with a non-storing ORR).
+        ("no null terminator", |b| {
+            // The terminator is the STRB WZR word just before the trailing BL/ADRP/ADD/RET.
+            let text_end = 0x400 + text_len(b);
+            let term = text_end - 5 * 4;
+            b[term..term + 4].copy_from_slice(&0xaa00_03e8u32.to_le_bytes()); // ORR W8,WZR,W0 (no store)
+        }),
+        // Corrupt the import name so no av_aes_init stub is found.
+        ("no av_aes_init import", |b| b[0x842] = b'X'),
+        // Remove the key-object reference after the initializer's call.
+        ("initializer loses key reference", |b| {
+            let text_end = 0x400 + text_len(b);
+            let adrp = text_end - 3 * 4; // the trailing ADRP that re-references the key object
+            b[adrp..adrp + 4].copy_from_slice(&0xd503_201fu32.to_le_bytes()); // NOP
+            let add = text_end - 2 * 4;
+            b[add..add + 4].copy_from_slice(&0xd503_201fu32.to_le_bytes()); // NOP
+        }),
+    ];
+    for (name, apply) in near_misses {
+        let mut bytes = valid.clone();
+        apply(&mut bytes);
+        assert!(
+            Cipher::from_binary_data(&bytes).is_err(),
+            "near-miss accepted: {name}"
+        );
+    }
+
+    // The missing-installation error names the override variable.
+    let error = Cipher::from_candidates(None, &[Path::new("/no/such/analyzer")])
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains(APP_PATH_VARIABLE));
+}
+
+// The synthetic __text starts at file offset 0x400 and runs to the end of the
+// instruction stream; the skeleton leaves the rest of the 0x900 image zeroed.
+fn text_len(binary: &[u8]) -> usize {
+    let start = 0x400;
+    let mut end = binary.len().min(0x820);
+    while end > start + 4 && binary[end - 4..end] == [0, 0, 0, 0] {
+        end -= 4;
+    }
+    end - start
+}
+
+#[test]
 fn extraction_rejects_unsupported_binaries_and_reports_missing_installations() {
     let valid = testfixture::engine_binary(KEY);
     type Mutation = fn(&mut Vec<u8>);

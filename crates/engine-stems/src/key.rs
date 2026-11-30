@@ -43,7 +43,7 @@ fn parse(data: &[u8]) -> Result<Image<'_>> {
     let endian = header.endian().context("parsing Engine DJ Mach-O binary")?;
     ensure!(
         header.cputype(endian) == CPU_TYPE_ARM64,
-        "unsupported Engine DJ architecture; select a binary with an ARM64 slice"
+        "unsupported Engine DJ architecture; select a macOS binary with an ARM64 slice (Engine DJ Desktop, verified against 5.1.0)"
     );
     let mut sections: Vec<&Section64<Endianness>> = Vec::new();
     let mut symbols = None;
@@ -152,7 +152,12 @@ fn extract_thin(data: &[u8]) -> Result<[u8; KEY_LEN]> {
             key = Some(candidate);
         }
     }
-    key.context("supported Engine DJ AES key initializer not found")
+    key.context(
+        "no supported Engine DJ AES key initializer found. This build extracts the \
+         stack-constructed key (XOR or subtract byte deobfuscation) used by Engine DJ \
+         Desktop, verified against version 5.1.0. A different or newer key layout is not \
+         yet supported; please report the Engine DJ version.",
+    )
 }
 
 fn decode(code: &[u8], offset: usize) -> Option<Instruction> {
@@ -286,16 +291,16 @@ fn initializer_key(code: &[u8]) -> Option<([u8; KEY_LEN], usize)> {
                 };
                 registers.set(target, value);
             }
-            Opcode::ADD | Opcode::EOR => {
+            // Byte deobfuscation uses add, subtract, or xor against a constant.
+            // Later Engine DJ builds construct the key with `SUB`.
+            Opcode::ADD | Opcode::SUB | Opcode::SUBS | Opcode::EOR => {
                 let value = registers
                     .value(first)
                     .zip(registers.value(second))
-                    .map(|(a, b)| {
-                        if instruction.opcode == Opcode::ADD {
-                            a.wrapping_add(b)
-                        } else {
-                            a ^ b
-                        }
+                    .map(|(a, b)| match instruction.opcode {
+                        Opcode::ADD => a.wrapping_add(b),
+                        Opcode::SUB | Opcode::SUBS => a.wrapping_sub(b),
+                        _ => a ^ b,
                     });
                 registers.set(target, value);
             }
