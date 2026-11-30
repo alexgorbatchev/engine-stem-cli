@@ -1,0 +1,19 @@
+[package]
+name = "engine-stems"
+version = "1.1.0"
+edition = "2024"
+license = "MIT"
+description = "Engine DJ per-sample stems encryption and lossless MP4 container editing"
+
+[dependencies]
+aes = "0.9.4"
+anyhow = "1.0.105"
+ecb = { version = "0.2.1", features = ["alloc"] }
+mp4-atom = { version = "0.17.1", features = ["strict"] }
+mp4box = { version = "0.14.0", default-features = false, features = ["edit"] }
+object = { version = "0.41.0", default-features = false, features = ["macho", "read_core", "std"] }
+same-file = "1.0.6"
+serde = { version = "1.0.229", features = ["derive"] }
+tempfile = "3.27.0"
+yaxpeax-arch = { version = "0.3.3", default-features = false }
+yaxpeax-arm = { version = "0.5.0", default-features = false, features = ["std"] }

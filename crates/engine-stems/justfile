@@ -1,0 +1,21 @@
+test:
+    mkdir -p .tmp
+    cargo test --package engine-stems --all-targets
+
+lint:
+    cargo clippy --package engine-stems --all-targets -- -D warnings
+
+coverage:
+    mkdir -p .tmp
+    cargo llvm-cov --package engine-stems --exclude-from-report engine-stem-cli --all-targets --fail-under-lines 90
+
+check: lint test coverage
+
+build:
+    cargo build --package engine-stems --release
+
+fmt:
+    cargo fmt --package engine-stems
+
+fmt-check:
+    cargo fmt --package engine-stems -- --check
