@@ -16,8 +16,8 @@ Synchronous first-track MP4 sample conversion and runtime key extraction for Eng
 
 ## Key extraction
 
-- Read the AES key at run time from a local Engine DJ ARM64 Mach-O binary; decode the binary, never execute it. Only the known `av_aes_init` initializer layout is supported, and unknown layouts fail closed.
-- Honor `ENGINE_DJ_APP_PATH`, then the default macOS installation paths. Never hardcode the key or embed bytes from which it can be recovered; `testfixture.rs` builds a synthetic Mach-O carrying a caller-chosen synthetic key. Never return or format the key bytes for display.
+- Read the AES key at run time from a local Engine DJ ARM64 Mach-O binary; decode the binary, never execute it. The extractor evaluates the stack-constructed key initializer (XOR or subtract byte deobfuscation) that Engine DJ reaches through its `av_aes_init` import, verified against Engine DJ Desktop 5.1.0, where the key is a `std::string` global filled by a static constructor and read through the libc++ small-string check. Evaluate the initializer rather than hardcoding offsets, keep work bounded on arbitrary input, and fail closed on unknown or ambiguous layouts. Error messages name the supported versions and layouts.
+- Honor `ENGINE_DJ_APP_PATH`, then the default macOS installation paths. Never hardcode the key or embed bytes from which it can be recovered; `testfixture.rs` builds synthetic Mach-O binaries for both layouts carrying a caller-chosen synthetic key. Never return or format the key bytes for display.
 
 ## Format contracts
 
