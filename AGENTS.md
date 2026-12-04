@@ -40,6 +40,6 @@ This Git repository contains a Cargo workspace with the `engine-stem-cli` binary
 
 ## Boundaries
 
-- Any runtime behavior change requires a corresponding test-file change and at least 90% line coverage; disable and restore the change to establish regression detection where practical.
+- For executable behavior changes, add or update meaningful behavioral tests and apply the coverage scope and metrics in the `programming` skill. Temporarily disable the behavior to prove the test fails, then restore it.
 - Persist standing instructions only, updating rules in place; keep progress and task history outside this file.
 - Publish releases, tags, packages, and deployments only with explicit user authorization.
