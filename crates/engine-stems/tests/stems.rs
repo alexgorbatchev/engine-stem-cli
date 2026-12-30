@@ -325,8 +325,7 @@ fn extraction_rejects_unsupported_binaries_and_reports_missing_installations() {
     // SAFETY: the mutex serializes this crate's environment access.
     unsafe { std::env::set_var("ENGINE_DJ_APP_PATH", present.path()) };
     assert!(Cipher::from_installation().is_ok());
-    unsafe { std::env::set_var("ENGINE_DJ_APP_PATH", "") };
-    assert!(Cipher::from_installation().is_err());
+    assert!(Cipher::from_candidates(None, &[]).is_err());
     let missing = present.path().with_extension("absent");
     let error = Cipher::from_candidates(Some(&missing), &[Path::new("/no/such/analyzer")])
         .err()

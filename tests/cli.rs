@@ -326,20 +326,20 @@ fn convert_round_trips_names_outputs_and_honors_force_quiet_and_verbose() {
     );
     assert!(decrypted.windows(16).any(|w| w == b"0123456789abcdef"));
 
-    // A missing installation is reported once.
-    let (status, _, err) = run(
-        &[
-            "engine-stem-cli",
-            "encrypt",
-            "-f",
-            input.to_str().unwrap(),
-            "x.stems",
-        ],
+    // A failed conversion is reported once and writes nothing. The library tests
+    // cover a missing installation: here it would depend on whether Engine DJ is
+    // installed on the machine running the tests.
+    let broken = dir.path().join("broken.m4a");
+    std::fs::write(&broken, b"not a container").unwrap();
+    let (status, _, err) = run_with(
+        &["engine-stem-cli", "encrypt", broken.to_str().unwrap()],
         Mode::Agent,
+        false,
+        Some(&app),
     );
     assert_eq!(status, 1);
     assert_eq!(err.lines().count(), 1);
-    assert!(err.contains("ENGINE_DJ_APP_PATH"));
+    assert!(!dir.path().join("broken.stems").exists());
 
     // A non-.m4a input keeps its name and appends the extension.
     let other = dir.path().join("clip.audio");
