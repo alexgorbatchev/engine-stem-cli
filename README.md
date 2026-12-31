@@ -59,7 +59,7 @@ engine-stem-cli --version
 Sample output (`--version`):
 
 ```text
-v1.1.0
+v1.2.0
 ```
 
 # Options & Flags

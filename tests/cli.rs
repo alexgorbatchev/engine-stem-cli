@@ -193,7 +193,7 @@ fn version_help_skill_and_completion_follow_the_shared_contract() {
     let _env = env_lock();
     for mode in [Mode::Human, Mode::Agent] {
         let (status, out, err) = run(&["engine-stem-cli", "--version"], mode);
-        assert_eq!((status, out.as_str(), err.as_str()), (0, "v1.1.0\n", ""));
+        assert_eq!((status, out.as_str(), err.as_str()), (0, "v1.2.0\n", ""));
 
         for args in [
             vec!["engine-stem-cli", "--help"],
@@ -810,7 +810,7 @@ fn native_binary_reports_version_and_agent_alert() {
         .output()
         .unwrap();
     assert!(output.status.success());
-    assert_eq!(output.stdout, b"v1.1.0\n");
+    assert_eq!(output.stdout, b"v1.2.0\n");
     assert!(output.stderr.is_empty());
 
     let output = Command::new(env!("CARGO_BIN_EXE_engine-stem-cli"))

@@ -30,7 +30,7 @@ AGENT=1 engine-stem-cli extract track.stems -o ./stems-output
 - `--output` / `-o` (path, default "") overrides the positional output of decrypt, encrypt, and generate; `--output-dir` / `-o` (path, default "") does so for extract. `--force` / `-f` (bool, default false) lets decrypt, encrypt, and generate overwrite an existing output.
 - `--format` (string, default `wav`) selects `wav` or `m4a` stems for extract. `--dry-run` (bool, default false) makes extract and generate print the plan without running FFmpeg or writing output.
 - `--model` / `-m` (path, default "") opens an ONNX model for generate; inference is unfinished. `--bitrate` / `-b` (string, default `640k`) is accepted but not applied.
-- Global: `--verbose` (bool, default false) logs diagnostics; `--quiet` / `-q` (bool, default false) suppresses status output; `--version` / `-v` (bool, default false) prints the version, such as `v1.1.0`.
+- Global: `--verbose` (bool, default false) logs diagnostics; `--quiet` / `-q` (bool, default false) suppresses status output; `--version` / `-v` (bool, default false) prints the version, such as `v1.2.0`.
 
 ## Output and outcomes
 

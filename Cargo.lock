@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "engine-stem-cli"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "cli-command-kit",
@@ -292,7 +292,7 @@ dependencies = [
 
 [[package]]
 name = "engine-stems"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "aes",
  "anyhow",
