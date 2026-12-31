@@ -1,7 +1,7 @@
 use crate::{model, output};
 use anyhow::{Context as _, Result, ensure};
 use cli_command_kit::{Mode, clap::ArgMatches, display_path};
-use engine_stems::{Cancelled, Cipher, Event, Operation, transform_file};
+use engine_stems::{Cancelled, Cipher, Encryption, Event, Operation, transform_file};
 use std::{
     ffi::OsString,
     io::{self, Write},
@@ -91,10 +91,10 @@ pub fn info(matches: &ArgMatches, context: &mut Context) -> Result<()> {
         writeln!(context.out, "{}", serde_json::to_string_pretty(&metadata)?)?;
         return Ok(());
     }
-    let encryption = if metadata.is_encrypted {
-        "Encrypted (Engine DJ Stems)"
-    } else {
-        "Decrypted / Standard M4A"
+    let encryption = match metadata.encryption {
+        Encryption::Clear => "Decrypted / Standard M4A",
+        Encryption::Encrypted => "Encrypted (Engine DJ Stems)",
+        Encryption::Undetermined => "Undetermined",
     };
     let located = |offset, size| format!("{offset} (size: {size} bytes)");
     output::key_values(
@@ -224,7 +224,7 @@ pub fn extract(matches: &ArgMatches, context: &mut Context) -> Result<()> {
     let metadata = engine_stems::inspect(&data).context("inspecting file")?;
 
     let mut decrypted = None;
-    if metadata.is_encrypted {
+    if metadata.encryption == Encryption::Encrypted {
         let temporary = tempfile::Builder::new()
             .prefix("engine-stem-cli-decrypted-")
             .suffix(".m4a")

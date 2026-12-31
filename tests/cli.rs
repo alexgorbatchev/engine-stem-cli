@@ -236,6 +236,68 @@ fn info_reports_metadata_json_and_both_output_modes() {
 }
 
 #[test]
+fn clear_multichannel_aac_is_reported_clear_and_extracts_without_engine_dj() {
+    let _env = env_lock();
+    let dir = tempfile::tempdir().unwrap();
+    // FFmpeg's 7.1 AAC frames do not start with the stereo element header.
+    let source = multichannel_m4a(dir.path());
+    let file = source.to_str().unwrap();
+
+    let (status, out, err) = run_with(
+        &["engine-stem-cli", "info", "--json", file],
+        Mode::Agent,
+        false,
+        None,
+    );
+    assert_eq!(status, 0, "{err}");
+    let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(value["IsEncrypted"], false);
+
+    let stems = dir.path().join("out");
+    let (status, _, err) = run_with(
+        &[
+            "engine-stem-cli",
+            "extract",
+            file,
+            "-o",
+            stems.to_str().unwrap(),
+        ],
+        Mode::Agent,
+        false,
+        None,
+    );
+    assert_eq!(status, 0, "{err}");
+    for stem in ["vocals", "drums", "bass", "other"] {
+        assert!(stems.join(format!("{stem}.wav")).is_file());
+    }
+}
+
+#[test]
+fn info_reports_an_undetermined_encryption_state() {
+    let _env = env_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("one.m4a");
+    std::fs::write(
+        &path,
+        testfixture::stems_container(&[b"0123456789abcdef".as_slice()]),
+    )
+    .unwrap();
+    let file = path.to_str().unwrap();
+
+    let (_, out, _) = run_with(
+        &["engine-stem-cli", "info", "--json", file],
+        Mode::Human,
+        false,
+        None,
+    );
+    let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(value["IsEncrypted"], serde_json::Value::Null);
+
+    let (_, agent, _) = run_with(&["engine-stem-cli", "info", file], Mode::Agent, false, None);
+    assert!(agent.contains("encryption:Undetermined\n"), "{agent}");
+}
+
+#[test]
 fn convert_round_trips_names_outputs_and_honors_force_quiet_and_verbose() {
     let _env = env_lock();
     let dir = tempfile::tempdir().unwrap();

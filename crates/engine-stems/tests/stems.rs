@@ -1,6 +1,6 @@
 use engine_stems::{
-    APP_PATH_VARIABLE, Cancelled, Cipher, Event, Operation, inspect, testfixture, transform,
-    transform_file,
+    APP_PATH_VARIABLE, Cancelled, Cipher, Encryption, Event, Operation, inspect, testfixture,
+    transform, transform_file,
 };
 use mp4_atom::{Co64, Decode, Encode, Header, Stco, Stsc, StscEntry, Stsz, StszSamples};
 use std::{
@@ -217,8 +217,8 @@ fn later_layout_subtract_initializer_extracts_the_same_key() {
         probe,
         "both layouts must extract the same key bytes"
     );
-    let other =
-        Cipher::from_binary_data(&testfixture::engine_binary_subtract(b"different-key456")).unwrap();
+    let other = Cipher::from_binary_data(&testfixture::engine_binary_subtract(b"different-key456"))
+        .unwrap();
     assert!(other.decrypt_sample(&sub.encrypt_sample(probe)).is_err());
 }
 
@@ -373,14 +373,17 @@ fn inspect_reports_metadata_and_encryption_state() {
     assert_eq!(decrypted.sample_rate, 44_100);
     assert_eq!(decrypted.sample_count, 2);
     assert_eq!(decrypted.chunk_count, 1);
-    assert!(!decrypted.is_encrypted);
+    assert_eq!(decrypted.encryption, Encryption::Clear);
 
     let cipher = cipher();
     let encrypted = testfixture::stems_container(&[
         cipher.encrypt_sample(b"first").as_slice(),
         cipher.encrypt_sample(b"second-frame").as_slice(),
     ]);
-    assert!(inspect(&encrypted).unwrap().is_encrypted);
+    assert_eq!(
+        inspect(&encrypted).unwrap().encryption,
+        Encryption::Encrypted
+    );
     assert!(inspect(b"not an mp4").is_err());
 }
 
@@ -404,6 +407,10 @@ fn round_trip_preserves_gaps_metadata_other_tracks_and_each_layout() {
                         assert_eq!(encrypted.stats.samples, 2);
                         assert_eq!(encrypted.stats.chunks, 2);
                         assert_eq!(encrypted.stats.padding_bytes, 32);
+                        assert_eq!(
+                            inspect(&encrypted.bytes).unwrap().encryption,
+                            Encryption::Encrypted
+                        );
                         assert_eq!(
                             first_track_samples(&encrypted.bytes),
                             first_track_samples(&input)
@@ -780,4 +787,38 @@ fn native_reference_preserves_every_sample_after_file_round_trip() {
         first_track_samples(&std::fs::read(&decrypted).unwrap()),
         first_track_samples(&before)
     );
+}
+
+/// The encryption state of a container with samples of these sizes, each
+/// starting with `first_byte`.
+fn state(sizes: &[usize], first_byte: u8) -> Encryption {
+    let samples: Vec<Vec<u8>> = sizes.iter().map(|size| vec![first_byte; *size]).collect();
+    let samples: Vec<&[u8]> = samples.iter().map(Vec::as_slice).collect();
+    inspect(&testfixture::stems_container(&samples))
+        .unwrap()
+        .encryption
+}
+
+#[test]
+fn encryption_is_decided_by_sample_sizes_then_the_clear_marker() {
+    for first_byte in [0x00, 0x20, 0x21, 0xde] {
+        assert_eq!(state(&[16, 32, 47], first_byte), Encryption::Clear);
+        assert_eq!(state(&[16, 0], first_byte), Encryption::Clear);
+    }
+    assert_eq!(state(&[16, 32, 48], 0xde), Encryption::Encrypted);
+    assert_eq!(state(&[16, 32, 48], 0x20), Encryption::Undetermined);
+    assert_eq!(state(&[16; 7], 0x21), Encryption::Undetermined);
+    assert_eq!(state(&[16; 8], 0x21), Encryption::Encrypted);
+    assert_eq!(state(&[16], 0xde), Encryption::Undetermined);
+    assert_eq!(state(&[], 0xde), Encryption::Undetermined);
+}
+
+#[test]
+fn a_constant_sample_size_is_clear_or_undetermined() {
+    for (size, expected) in [(16u32, Encryption::Undetermined), (24, Encryption::Clear)] {
+        let mut data = testfixture::stems_container(&[[0xde; 48].as_slice()]);
+        let stsz = data.windows(4).position(|kind| kind == b"stsz").unwrap();
+        data[stsz + 8..stsz + 12].copy_from_slice(&size.to_be_bytes());
+        assert_eq!(inspect(&data).unwrap().encryption, expected);
+    }
 }

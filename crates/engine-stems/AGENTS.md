@@ -1,6 +1,6 @@
 ---
 created_on: 2026-10-14 16:19
-last_modified: 2026-11-30 00:00
+last_modified: 2026-12-30 00:00
 status: current
 ---
 
@@ -25,7 +25,7 @@ Synchronous first-track MP4 sample conversion and runtime key extraction for Eng
 - Preserve gaps and unselected tracks. Replacing a media box requires relocating every track's chunk offsets, including offsets inside that replacement; keep the two-stage layout and equal-width offset replacement.
 - Revalidate the final sample tables. Reject unsupported independently indexed byte-offset structures rather than silently corrupting them.
 - Preserve atomic same-directory publication, source-alias rejection, and typed cancellation before publication. Report progress through the ordered `Event` stream.
-- `inspect` reads only the boxes it reports and mirrors the Go first-byte encryption heuristic, so containers that conversion rejects can still be inspected.
+- `inspect` reads only the boxes it reports, so containers that conversion rejects can still be inspected. It classifies encryption by sample sizes and the clear-frame marker as `engine-stems-blood` does, reporting an undetermined state rather than guessing; keep the two in agreement.
 
 ## Boundaries
 

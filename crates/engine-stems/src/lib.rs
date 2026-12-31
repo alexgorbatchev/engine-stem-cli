@@ -9,7 +9,7 @@ pub mod testfixture;
 use anyhow::{Context, Result, ensure};
 pub use container::{Converted, Event, Operation, Stats, transform};
 pub use crypto::{APP_PATH_VARIABLE, Cipher};
-pub use inspect::{Metadata, inspect};
+pub use inspect::{Encryption, Metadata, inspect};
 use std::{
     io::Write,
     path::Path,

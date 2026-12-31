@@ -4,7 +4,7 @@ description: Use when inspecting, decrypting, encrypting, or extracting Engine D
 author: alexgorbatchev
 metadata:
   created_on: 2026-11-30 00:00
-  last_modified: 2026-12-16 05:38
+  last_modified: 2026-12-30 00:00
   status: current
 ---
 
@@ -23,9 +23,9 @@ AGENT=1 engine-stem-cli extract track.stems -o ./stems-output
 
 ## Commands and flags
 
-- `engine-stem-cli info <file>` prints size, `mdat`/`moov` offsets, sample and chunk counts, encryption status, and channel layout. `--json` (bool, default false) prints an object with `FileSize`, `MdatOffset`, `MdatSize`, `MoovOffset`, `MoovSize`, `SampleCount`, `ChunkCount`, `IsEncrypted`, `ChannelCount`, `SampleRate`.
+- `engine-stem-cli info <file>` prints size, `mdat`/`moov` offsets, sample and chunk counts, encryption status, and channel layout. `--json` (bool, default false) prints an object with `FileSize`, `MdatOffset`, `MdatSize`, `MoovOffset`, `MoovSize`, `SampleCount`, `ChunkCount`, `IsEncrypted`, `ChannelCount`, `SampleRate`. Sample sizes decide the status: `Decrypted / Standard M4A` (`IsEncrypted: false`) has a sample that is not whole 16-byte blocks, `Encrypted (Engine DJ Stems)` (`true`) does not, and `Undetermined` (`null`) has too few samples or a constant size that cannot tell.
 - `engine-stem-cli decrypt <input.stems> [output.m4a]` and `engine-stem-cli encrypt <input.m4a> [output.stems]` convert every first-track sample; the output defaults to the input name with the new extension.
-- `engine-stem-cli extract <file> [output-dir]` splits the 8 channels with FFmpeg into stereo stems: channels 0–1 vocals, 2–3 drums, 4–5 bass, 6–7 other. The directory defaults to `<input-basename>-stems`; existing stem files are overwritten. Encrypted input is decrypted through a temporary file, even under `--dry-run`.
+- `engine-stem-cli extract <file> [output-dir]` splits the 8 channels with FFmpeg into stereo stems: channels 0–1 vocals, 2–3 drums, 4–5 bass, 6–7 other. The directory defaults to `<input-basename>-stems`; existing stem files are overwritten. Input with an `Encrypted` status is decrypted through a temporary file, even under `--dry-run`; other input goes to FFmpeg as it is.
 - `engine-stem-cli generate <input-track> [output.stems]` does not separate sources: it only encrypts prepared multichannel audio, the same as `encrypt`, and ignores `--bitrate`.
 - `--output` / `-o` (path, default "") overrides the positional output of decrypt, encrypt, and generate; `--output-dir` / `-o` (path, default "") does so for extract. `--force` / `-f` (bool, default false) lets decrypt, encrypt, and generate overwrite an existing output.
 - `--format` (string, default `wav`) selects `wav` or `m4a` stems for extract. `--dry-run` (bool, default false) makes extract and generate print the plan without running FFmpeg or writing output.

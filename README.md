@@ -19,6 +19,7 @@
 # How it Really Works
 
 - Encryption and decryption recover the key at run time from a local Engine DJ Mach-O application binary with an ARM64 slice, by evaluating its key initializer (verified against Engine DJ Desktop 5.1.0). Unknown or ambiguous layouts return an error that names the supported versions. Set `ENGINE_DJ_APP_PATH` to select a binary outside the default macOS installation paths, including when running on Linux or Intel macOS.
+- The encryption status comes from the sample sizes: an encrypted track lists only multiples of 16 bytes. A track with any other size is `Decrypted / Standard M4A` (`IsEncrypted: false` in JSON). Too few samples to tell, or one constant size that uncompressed audio can also have, is `Undetermined` (`null`), which `extract` passes to FFmpeg without decrypting. Releases up to v1.1.0 guessed from one byte and could report clear multichannel AAC as encrypted.
 - Extraction assigns channels 0–1 to vocals, 2–3 to drums, 4–5 to bass, and 6–7 to other. It overwrites existing extracted files.
 - Encrypted extraction creates and removes a temporary decrypted file, including with `--dry-run`; that option only skips FFmpeg execution.
 - `AGENT=1` selects compact status and metadata output. Progress and results share stdout; verbose subprocess diagnostics can also appear on stderr. Failures exit with status 1, and cancellation exits with status 130.

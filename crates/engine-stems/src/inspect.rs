@@ -2,7 +2,31 @@
 //! reports, so containers that conversion rejects can still be inspected.
 
 use anyhow::{Context, Result, ensure};
-use serde::Serialize;
+use serde::{Serialize, Serializer};
+
+/// What the first track's samples show about Engine DJ encryption, which stores
+/// every sample as whole AES blocks and lists each size.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Encryption {
+    /// At least one sample is not whole AES blocks, so decryption would refuse it.
+    Clear,
+    Encrypted,
+    /// Too few samples to tell, or one constant size that uncompressed audio
+    /// can also have.
+    Undetermined,
+}
+
+/// `IsEncrypted` is `true`, `false`, or `null` when undetermined.
+impl Serialize for Encryption {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Clear => Some(false),
+            Self::Encrypted => Some(true),
+            Self::Undetermined => None,
+        }
+        .serialize(serializer)
+    }
+}
 
 /// Field names are the published `info --json` contract.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -15,7 +39,8 @@ pub struct Metadata {
     pub moov_size: usize,
     pub sample_count: usize,
     pub chunk_count: usize,
-    pub is_encrypted: bool,
+    #[serde(rename = "IsEncrypted")]
+    pub encryption: Encryption,
     /// Always the Engine DJ stems layout; not read from the container.
     pub channel_count: usize,
     /// Always the Engine DJ stems rate; not read from the container.
@@ -71,6 +96,10 @@ fn required(data: &[u8], parent: Found, kind: &[u8; 4]) -> Result<Found> {
     child(data, parent, kind)
         .with_context(|| format!("no {} box found", String::from_utf8_lossy(kind)))
 }
+
+/// Sizes that all fit whole blocks by chance become implausible at this many
+/// samples, even when a sample starts like clear audio.
+const CONCLUSIVE_SAMPLES: usize = 8;
 
 struct SampleTable<'data> {
     sample_count: usize,
@@ -174,20 +203,47 @@ impl<'data> SampleTable<'data> {
         None
     }
 
-    /// Probes the second sample: a plain AAC stems frame starts with a CPE(0)
-    /// element (`0x20` or `0x21`); otherwise the payload is treated as encrypted.
-    /// This mirrors the Go heuristic, including its first-byte-only test.
-    fn is_encrypted(&self, data: &[u8]) -> bool {
+    /// Whether the second sample, which carries the first audible frame, lies in
+    /// the media box and starts like a clear AAC stereo element (`0x20`/`0x21`).
+    fn has_clear_marker(&self, data: &[u8], media: Found) -> bool {
         let Some((offset, size)) = self.second_sample_offset().zip(self.size(1)) else {
             return false;
         };
-        let Some(sample) = offset
-            .checked_add(size)
-            .and_then(|end| data.get(offset..end))
-        else {
-            return false;
+        let body = if u32_at(data, media.offset) == Some(1) {
+            16
+        } else {
+            8
         };
-        size >= 16 && !matches!(sample[0], 0x20 | 0x21)
+        let end = media.offset.saturating_add(media.size).min(data.len());
+        offset >= media.offset + body
+            && offset.checked_add(size).is_some_and(|last| last <= end)
+            && size > 0
+            && matches!(data[offset], 0x20 | 0x21)
+    }
+
+    /// Classifies by sample sizes, so that clear audio with any channel layout
+    /// is not mistaken for ciphertext. Matches `engine-stems-blood`.
+    fn encryption(&self, data: &[u8], media: Found) -> Encryption {
+        if self.constant_size > 0 {
+            return if self.sample_count > 0 && !self.constant_size.is_multiple_of(16) {
+                Encryption::Clear
+            } else {
+                Encryption::Undetermined
+            };
+        }
+        let partial_block = |sample| {
+            self.size(sample)
+                .is_none_or(|size| size == 0 || !size.is_multiple_of(16))
+        };
+        if (0..self.sample_count).any(partial_block) {
+            Encryption::Clear
+        } else if self.sample_count < 2
+            || (self.sample_count < CONCLUSIVE_SAMPLES && self.has_clear_marker(data, media))
+        {
+            Encryption::Undetermined
+        } else {
+            Encryption::Encrypted
+        }
     }
 }
 
@@ -209,7 +265,7 @@ pub fn inspect(data: &[u8]) -> Result<Metadata> {
         moov_size: moov.size,
         sample_count: table.sample_count,
         chunk_count: table.chunk_count,
-        is_encrypted: table.is_encrypted(data),
+        encryption: table.encryption(data, mdat),
         channel_count: 8,
         sample_rate: 44_100,
     })
