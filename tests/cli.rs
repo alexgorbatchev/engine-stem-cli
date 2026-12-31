@@ -316,7 +316,10 @@ fn convert_round_trips_names_outputs_and_honors_force_quiet_and_verbose() {
         Some(&app),
     );
     assert_eq!(status, 0);
-    assert!(out.contains("Sample table:"));
+    assert!(
+        out.lines()
+            .any(|line| line.starts_with("Sample table: ") && line.ends_with(" across 1 chunk"))
+    );
     let decrypted = std::fs::read(&recovered).unwrap();
     assert_eq!(
         cipher

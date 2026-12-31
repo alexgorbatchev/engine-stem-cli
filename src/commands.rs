@@ -147,6 +147,11 @@ pub fn convert(matches: &ArgMatches, context: &mut Context, operation: Operation
     Ok(())
 }
 
+fn sample_table(samples: usize, chunks: usize) -> String {
+    let noun = if chunks == 1 { "chunk" } else { "chunks" };
+    format!("Sample table: {samples} samples across {chunks} {noun}")
+}
+
 fn transform(
     input: &Path,
     destination: &Path,
@@ -168,10 +173,7 @@ fn transform(
                 )
             }
             Event::Table { samples, chunks } => {
-                writeln!(
-                    out,
-                    "Sample table: {samples} samples across {chunks} chunks"
-                )
+                writeln!(out, "{}", sample_table(samples, chunks))
             }
             Event::Padding { bytes } => match operation {
                 Operation::Decrypt => writeln!(out, "Stripped {bytes} bytes of PKCS#7 padding"),
@@ -399,4 +401,21 @@ pub fn generate(matches: &ArgMatches, context: &mut Context) -> Result<()> {
     }
     context.ok(&format!("Successfully generated {to}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sample_table;
+
+    #[test]
+    fn the_sample_table_counts_one_chunk_in_the_singular() {
+        assert_eq!(
+            sample_table(12, 1),
+            "Sample table: 12 samples across 1 chunk"
+        );
+        assert_eq!(
+            sample_table(12, 2),
+            "Sample table: 12 samples across 2 chunks"
+        );
+    }
 }
