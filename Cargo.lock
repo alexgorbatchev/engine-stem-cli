@@ -283,6 +283,7 @@ dependencies = [
  "mp4-atom",
  "ort",
  "rustix",
+ "same-file",
  "serde_json",
  "signal-hook",
  "tempfile",

@@ -54,7 +54,15 @@ fn run(args: &[&str], mode: Mode) -> (u8, String, String) {
 
 /// Builds a multichannel AAC container with FFmpeg for end-to-end coverage.
 fn multichannel_m4a(dir: &Path) -> PathBuf {
-    let path = dir.join("source.m4a");
+    aac_m4a(dir, "source.m4a", "7.1", 8)
+}
+
+/// Builds an AAC container with the given FFmpeg layout and channel count.
+fn aac_m4a(dir: &Path, name: &str, layout: &str, channels: usize) -> PathBuf {
+    let path = dir.join(name);
+    let mapping: String = (0..channels)
+        .map(|channel| format!("|c{channel}=c0"))
+        .collect();
     let status = Command::new("ffmpeg")
         .args([
             "-y",
@@ -66,21 +74,118 @@ fn multichannel_m4a(dir: &Path) -> PathBuf {
             "-i",
         ])
         .arg("sine=frequency=440:duration=1")
-        .args([
-            "-filter_complex",
-            "[0:a]pan=7.1|c0=c0|c1=c0|c2=c0|c3=c0|c4=c0|c5=c0|c6=c0|c7=c0[a]",
-            "-map",
-            "[a]",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "512k",
-        ])
+        .args(["-filter_complex", &format!("[0:a]pan={layout}{mapping}[a]")])
+        .args(["-map", "[a]", "-c:a", "aac", "-b:a", "512k"])
         .arg(&path)
         .status()
         .expect("ffmpeg must be installed for the extraction tests");
     assert!(status.success(), "ffmpeg failed to build the fixture");
     path
+}
+
+#[test]
+fn extract_refuses_input_without_eight_channels_and_keeps_existing_stems() {
+    let _env = env_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let app = install(dir.path());
+    let stems = ["vocals", "drums", "bass", "other"].map(|stem| format!("{stem}.wav"));
+
+    for (layout, channels) in [("mono", 1), ("stereo", 2), ("5.1", 6), ("6.1", 7)] {
+        let source = aac_m4a(dir.path(), &format!("c{channels}.m4a"), layout, channels);
+        let encrypted = dir.path().join(format!("c{channels}.stems"));
+        let (status, _, err) = run_with(
+            &[
+                "engine-stem-cli",
+                "encrypt",
+                source.to_str().unwrap(),
+                encrypted.to_str().unwrap(),
+            ],
+            Mode::Agent,
+            false,
+            Some(&app),
+        );
+        assert_eq!(status, 0, "{err}");
+
+        for input in [&source, &encrypted] {
+            let file = input.to_str().unwrap();
+            let existing = dir.path().join("existing");
+            std::fs::create_dir_all(&existing).unwrap();
+            for name in &stems {
+                std::fs::write(existing.join(name), b"old stem").unwrap();
+            }
+            let fresh = dir.path().join("fresh");
+            for output in [&existing, &fresh] {
+                let (status, out, err) = run_with(
+                    &[
+                        "engine-stem-cli",
+                        "extract",
+                        file,
+                        "-o",
+                        output.to_str().unwrap(),
+                    ],
+                    Mode::Agent,
+                    false,
+                    Some(&app),
+                );
+                assert_eq!(status, 1, "{channels} channels: {out}");
+                assert!(
+                    err.starts_with("ERR: FFmpeg could not decode clear stem audio: "),
+                    "{err}"
+                );
+                assert!(err.contains("not available from input layout"), "{err}");
+                assert!(!out.contains("Successfully"), "{out}");
+            }
+            assert!(!fresh.exists(), "a refusal created the output directory");
+            assert_eq!(std::fs::read_dir(&existing).unwrap().count(), stems.len());
+            for name in &stems {
+                assert_eq!(std::fs::read(existing.join(name)).unwrap(), b"old stem");
+            }
+
+            // As in the Blood port, a dry run prints the invocation unchecked.
+            let (status, out, err) = run_with(
+                &[
+                    "engine-stem-cli",
+                    "extract",
+                    file,
+                    "-o",
+                    fresh.to_str().unwrap(),
+                    "--dry-run",
+                ],
+                Mode::Agent,
+                false,
+                Some(&app),
+            );
+            assert_eq!(status, 0, "{err}");
+            assert!(out.contains("channelmap=map=6|7"), "{out}");
+            assert!(!fresh.exists());
+        }
+    }
+}
+
+#[test]
+fn extract_refuses_to_replace_its_own_input() {
+    let _env = env_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let source = aac_m4a(dir.path(), "vocals.m4a", "7.1", 8);
+    let before = std::fs::read(&source).unwrap();
+    let (status, _, err) = run(
+        &[
+            "engine-stem-cli",
+            "extract",
+            source.to_str().unwrap(),
+            "-o",
+            dir.path().to_str().unwrap(),
+            "--format",
+            "m4a",
+        ],
+        Mode::Agent,
+    );
+    assert_eq!(status, 1);
+    assert!(
+        err.contains("input and output refer to the same file"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read(&source).unwrap(), before);
 }
 
 #[test]

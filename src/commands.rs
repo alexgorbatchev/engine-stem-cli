@@ -1,5 +1,5 @@
 use crate::{model, output};
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use cli_command_kit::{Mode, clap::ArgMatches, display_path};
 use engine_stems::{Cancelled, Cipher, Encryption, Event, Operation, transform_file};
 use std::{
@@ -12,7 +12,8 @@ use std::{
 };
 
 const STEMS: [&str; 4] = ["vocals", "drums", "bass", "other"];
-const CHANNEL_SPLIT: &str = "[0:a]pan=stereo|c0=c0|c1=c1[s1];[0:a]pan=stereo|c0=c2|c1=c3[s2];[0:a]pan=stereo|c0=c4|c1=c5[s3];[0:a]pan=stereo|c0=c6|c1=c7[s4]";
+/// `channelmap` fails on input that lacks a channel, where `pan` would write silence.
+const CHANNEL_SPLIT: &str = "[0:a:0]channelmap=map=0|1:channel_layout=stereo[s1];[0:a:0]channelmap=map=2|3:channel_layout=stereo[s2];[0:a:0]channelmap=map=4|5:channel_layout=stereo[s3];[0:a:0]channelmap=map=6|7:channel_layout=stereo[s4]";
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const INTERRUPT_GRACE: Duration = Duration::from_secs(2);
 
@@ -239,17 +240,9 @@ pub fn extract(matches: &ArgMatches, context: &mut Context) -> Result<()> {
         decrypted = Some(temporary);
     }
 
+    let audio = decrypted.as_deref().unwrap_or(&input);
     let outputs = STEMS.map(|stem| directory.join(format!("{stem}.{format}")));
-    let mut arguments: Vec<OsString> = ["-y", "-hide_banner", "-strict", "-2", "-i"]
-        .map(OsString::from)
-        .into();
-    arguments.push(decrypted.as_deref().unwrap_or(&input).into());
-    arguments.extend(["-filter_complex", CHANNEL_SPLIT].map(OsString::from));
-    for (index, path) in outputs.iter().enumerate() {
-        arguments.push("-map".into());
-        arguments.push(format!("[s{}]", index + 1).into());
-        arguments.push(path.into());
-    }
+    let arguments = ffmpeg_arguments(audio, &outputs);
     // Printed to be run, so its paths stay openable instead of home-folded.
     let invocation = arguments
         .iter()
@@ -278,13 +271,25 @@ pub fn extract(matches: &ArgMatches, context: &mut Context) -> Result<()> {
             return Err(error).context("FFmpeg executable not found in PATH");
         }
     };
+    for path in &outputs {
+        ensure!(
+            path.metadata().is_err() || !same_file::is_same_file(&input, path)?,
+            "input and output refer to the same file"
+        );
+    }
+    let existed = directory.exists();
     std::fs::create_dir_all(&directory)
         .with_context(|| format!("creating output directory {directory:?}"))?;
     context.info(&format!(
         "Extracting stems into {}/...",
         display_path(&directory)
     ))?;
-    run_ffmpeg(&ffmpeg, &arguments, context)?;
+    let split = split_stems(&ffmpeg, audio, &directory, &outputs, context);
+    if split.is_err() && !existed {
+        // Only an empty directory is removed, so the failure is what to report.
+        let _ = std::fs::remove_dir(&directory);
+    }
+    split?;
 
     context.ok("Successfully extracted stems:")?;
     if !context.quiet {
@@ -300,17 +305,67 @@ pub fn extract(matches: &ArgMatches, context: &mut Context) -> Result<()> {
     Ok(())
 }
 
-fn run_ffmpeg(ffmpeg: &Path, arguments: &[OsString], context: &mut Context) -> Result<()> {
+fn ffmpeg_arguments(audio: &Path, outputs: &[PathBuf]) -> Vec<OsString> {
+    let mut arguments: Vec<OsString> = ["-y", "-hide_banner", "-strict", "-2", "-i"]
+        .map(OsString::from)
+        .into();
+    arguments.push(audio.into());
+    arguments.extend(["-filter_complex", CHANNEL_SPLIT].map(OsString::from));
+    for (index, path) in outputs.iter().enumerate() {
+        arguments.push("-map".into());
+        arguments.push(format!("[s{}]", index + 1).into());
+        arguments.push(path.into());
+    }
+    arguments
+}
+
+/// Writes the stems beside their destinations and moves them into place only
+/// after FFmpeg succeeds: it truncates its outputs before it rejects the input.
+fn split_stems(
+    ffmpeg: &Path,
+    audio: &Path,
+    directory: &Path,
+    outputs: &[PathBuf],
+    context: &mut Context,
+) -> Result<()> {
+    let staging = tempfile::Builder::new()
+        .prefix(".engine-stem-cli-")
+        .tempdir_in(directory)
+        .context("creating staging directory")?;
+    let staged: Vec<PathBuf> = outputs
+        .iter()
+        .map(|path| {
+            staging
+                .path()
+                .join(path.file_name().expect("a stem file name"))
+        })
+        .collect();
+    let log = staging.path().join("ffmpeg.log");
+
     let mut command = Command::new(ffmpeg);
-    command.args(arguments).stdin(Stdio::null());
+    command.stdin(Stdio::null());
     if context.verbose {
         context.out.flush()?;
     } else {
-        command.stdout(Stdio::null()).stderr(Stdio::null());
+        let errors = std::fs::File::create(&log).context("creating FFmpeg log")?;
+        command.args(["-loglevel", "error"]);
+        command.stdout(Stdio::null()).stderr(errors);
     }
+    command.args(ffmpeg_arguments(audio, &staged));
     let mut child = command.spawn().context("executing ffmpeg")?;
     let status = wait(&mut child, context.cancel)?;
-    ensure!(status.success(), "executing ffmpeg: {status}");
+    if !status.success() {
+        // Verbose runs have already shown FFmpeg's diagnostics.
+        let diagnostic = std::fs::read(&log).unwrap_or_default();
+        let diagnostic = String::from_utf8_lossy(&diagnostic);
+        match diagnostic.lines().next() {
+            Some(line) => bail!("FFmpeg could not decode clear stem audio: {}", line.trim()),
+            None => bail!("FFmpeg could not decode clear stem audio: {status}"),
+        }
+    }
+    for (from, to) in staged.iter().zip(outputs) {
+        std::fs::rename(from, to).with_context(|| format!("publishing stem {to:?}"))?;
+    }
     Ok(())
 }
 
