@@ -57,9 +57,9 @@ pub fn engine_binary_subtract(key: &[u8; KEY_LEN]) -> Vec<u8> {
     for index in 0..key.len() as u32 {
         let constant = (index as u8).wrapping_mul(7).wrapping_add(3);
         words.extend([
-            0x3940_03e8 | (index + 4) << 10,     // LDRB W8,[SP,#i+4]
+            0x3940_03e8 | (index + 4) << 10,         // LDRB W8,[SP,#i+4]
             0x5100_0108 | u32::from(constant) << 10, // SUB W8,W8,#constant
-            0x3900_03e8 | (index + 4) << 10,     // STRB W8,[SP,#i+4]
+            0x3900_03e8 | (index + 4) << 10,         // STRB W8,[SP,#i+4]
         ]);
     }
     words.extend([

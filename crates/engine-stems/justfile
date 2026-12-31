@@ -9,7 +9,7 @@ coverage:
     mkdir -p .tmp
     cargo llvm-cov --package engine-stems --exclude-from-report engine-stem-cli --all-targets --fail-under-lines 90
 
-check: lint test coverage
+check: fmt-check lint test coverage
 
 build:
     cargo build --package engine-stems --release
