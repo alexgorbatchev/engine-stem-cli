@@ -1,0 +1,25 @@
+Package {
+    name: "engine_stem_cli"
+    version: "0.1.0"
+    toolchain: "0.0.28"
+    entry: "engine_stem_cli.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    // A replaced output file keeps its exact permissions through std's fchmod. `generate --model` loads
+    // ONNX Runtime at run time and calls it through the addresses it exports.
+    ffi: Ffi {
+        symbols: ["dlopen", "dlsym", "_NSGetExecutablePath", "@indirect"]
+        linux: Link { libs: ["dl"] }
+    }
+    deps: [
+        Dep {
+            name: "cli_command_kit"
+            source: .Git { url: "https://github.com/alexgorbatchev/cli-command-kit-blood.git", rev: "9bbf324d5a441079a7ea0456b1485f69caab82af" }
+            caps: [.Env, .Fs, .Process, .Stdio]
+        }
+        Dep {
+            name: "engine_stems_blood"
+            source: .Git { url: "https://github.com/alexgorbatchev/engine-stems-blood.git", rev: "54e4ec232c932d04d8bca29e4dbd51aa27c98349" }
+            caps: []
+        }
+    ]
+}

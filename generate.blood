@@ -1,0 +1,92 @@
+namespace engine_stem_cli
+
+/// The arguments of one `generate` run. Empty `output` and `model` mean they were not given.
+priv struct Generation {
+    source: str,
+    output: str,
+    model: str,
+    bitrate: str,
+    force: bool,
+    dry_run: bool,
+}
+
+/// Replaces the extension of the file a path names, as the released CLI does: trailing separators
+/// are dropped, and a path that names no file, such as `..` or `/`, stays as it is.
+priv fn with_stems_extension(path: str) -> str {
+    let end = path.len()
+    loop {
+        if end >= 1 && path.byte(end - 1) == '/' {
+            end -= 1
+        } else if end >= 2 && path.byte(end - 1) == '.' && path.byte(end - 2) == '/' {
+            end -= 2
+        } else {
+            break
+        }
+    }
+    let start = end
+    while start > 0 && path.byte(start - 1) != '/' { start -= 1 }
+    let name = path[start..end]
+    if name == "" || name == "." || name == ".." { return path.clone() }
+    let stem = end
+    let at = end - 1
+    while at > start {
+        if path.byte(at) == '.' {
+            stem = at
+            break
+        }
+        at -= 1
+    }
+    // The released build turns a bare `..name` into `..` rather than `..stems`.
+    if end == path.len() && path[start..stem] == "." {
+        return "${path[..start + 2]}"
+    }
+    "${path[..stem]}.stems"
+}
+
+/// Encrypts prepared multichannel audio into a stems container. The released CLI neither separates
+/// sources nor applies the bitrate, so neither does this.
+priv fn generate(request: Generation, reporter: Reporter)
+    needs { DynamicLoader, ExecutablePath, OrtCalls, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Signals, std.sys.Stdio, std.Unsafe }
+    fails { std.sys.IoError, CommandError }
+{
+    let destination = if request.output == "" { with_stems_extension(request.source) } else { request.output.clone() }
+    let from = display_path(request.source)
+    let to = display_path(destination)
+    let model = request.model.clone()
+    let bitrate = request.bitrate.clone()
+
+    if request.dry_run {
+        if reporter.agent {
+            let shown = display_path(model)
+            std.sys.Stdio.write_out("dry_run: generate $from -> $to (model: $shown, bitrate: $bitrate)\n")?
+        } else {
+            let shown = if model == "" { "default ONNX model" } else { display_path(model) }
+            std.sys.Stdio.write_out("Dry run - Steps to generate $to from $from:\n  1. ONNX Model Inference ($shown)\n  2. Encode 8-channel AAC-LC audio (bitrate: $bitrate, matching source fidelity)\n  3. AES-128-ECB sample encryption with PKCS#7 padding\n  4. Build MP4 container with stbl sample tables to $to\n")?
+        }
+        return
+    }
+
+    let stopped = CommandError { reason: "conversion cancelled", exit_code: 130 }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer close_signals(move signals)
+    check_paths(request.source, destination, request.force)?
+    report_status(reporter, "INFO", "Generating Engine DJ stems file $to from $from...")?
+    report_detail(reporter, "Generating Engine DJ .stems file: $from -> $to")?
+    if model != "" {
+        report_detail(reporter, "Using ONNX model: ${display_path(model)}")?
+    }
+    report_detail(reporter, "Target Audio Quality / Bitrate: $bitrate (8-channel AAC-LC)")?
+    if model != "" {
+        if followed(model).is_none() {
+            fail CommandError { reason: "ONNX model file ${quoted(model)} does not exist" }
+        }
+        check_model(model)?
+    }
+    try { transform(.Encrypt, request.source, destination, reporter, signals, stopped)? } catch {
+        engine_stems_blood.BadContainer { reason } => fail CommandError { reason: "building stems container: $reason" },
+        CommandError { reason, exit_code } => fail CommandError { reason: "building stems container: $reason", exit_code },
+        error => fail error,
+    }
+    report_detail(reporter, "Successfully generated Engine DJ .stems file at $to")?
+    report_status(reporter, "OK", "Successfully generated $to")?
+}

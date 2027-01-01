@@ -1,7 +1,7 @@
 > [!WARNING]
 > This repository does not include Engine DJ encryption keys, proprietary Engine DJ source code, or Engine DJ application binaries. The encryption key is extracted at run time from your own local Engine DJ installation. Test fixtures use synthetic key values.
 
-`engine-stem-cli` helps DJs inspect Engine DJ stem containers, decrypt them to multichannel M4A, extract individual stereo parts, and repackage prepared audio.
+`engine-stem-cli` helps DJs inspect Engine DJ stem containers, decrypt them to multichannel M4A, extract individual stereo parts, and repackage prepared audio. It is written in [Blood](https://github.com/anomalyco/blood) 0.0.28 and uses the [standalone Engine stem library](https://github.com/alexgorbatchev/engine-stems-blood) for containers, key recovery, decryption, and encryption, plus FFmpeg for strict local decoding.
 
 # What It Does
 
@@ -9,32 +9,43 @@
 - **Decrypt:** Convert encrypted stem containers to multichannel M4A.
 - **Encrypt:** Package prepared multichannel M4A audio as Engine DJ stems.
 - **Extract:** Write vocals, drums, bass, and other stereo tracks with FFmpeg.
+- **Generate:** Encrypt prepared multichannel audio as Engine DJ stems (source separation is unfinished).
 
 # How It Works
 
 - Provide a `.stems` or prepared multichannel `.m4a` file.
-- Inspect its metadata, encrypt or decrypt its audio, or extract four stereo pairs.
+- Inspect its metadata, encrypt or decrypt its audio, extract four stereo pairs, or generate a prepared container.
 - Choose an output path explicitly or use the command's default filename.
 
 # How it Really Works
 
-- Encryption and decryption recover the key at run time from a local Engine DJ Mach-O application binary with an ARM64 slice, by evaluating its key initializer (verified against Engine DJ Desktop 5.1.0). Unknown or ambiguous layouts return an error that names the supported versions. Set `ENGINE_DJ_APP_PATH` to select a binary outside the default macOS installation paths, including when running on Linux or Intel macOS.
-- The encryption status comes from the sample sizes: an encrypted track lists only multiples of 16 bytes. A track with any other size is `Decrypted / Standard M4A` (`IsEncrypted: false` in JSON). Too few samples to tell, or one constant size that uncompressed audio can also have, is `Undetermined` (`null`), which `extract` passes to FFmpeg without decrypting. Releases up to v1.1.0 guessed from one byte and could report clear multichannel AAC as encrypted.
+- Encryption and decryption recover the key at run time from a local Engine DJ Mach-O application binary with an ARM64 slice, by evaluating its key initializer (verified against Engine DJ Desktop 5.1.0). Unknown or ambiguous layouts return an error that names the supported versions. Set `ENGINE_DJ_APP_PATH` to select a binary outside the default macOS installation paths, including when running on Linux. The key is decoded, never executed, and never printed.
+- The encryption status comes from the sample sizes: an encrypted track lists only multiples of 16 bytes. A track with any other size is `Decrypted / Standard M4A` (`IsEncrypted: false` in JSON). Too few samples to tell, or one constant size that uncompressed audio can also have, is `Undetermined` (`null`), which `extract` passes to FFmpeg without decrypting.
 - Extraction assigns channels 0–1 to vocals, 2–3 to drums, 4–5 to bass, and 6–7 to other. Input with fewer than eight channels is refused. It overwrites existing extracted files, but only after FFmpeg has written all four; a failed or cancelled extraction leaves them unchanged.
 - Encrypted extraction creates and removes a temporary decrypted file, including with `--dry-run`; that option only skips FFmpeg execution.
 - `AGENT=1` selects compact status and metadata output. Progress and results share stdout; verbose subprocess diagnostics can also appear on stderr. Failures exit with status 1, and cancellation exits with status 130.
-- Conversions replace the output atomically, preserve the source and any existing output on error or cancellation, and reject an input that aliases the output. Text output folds the home directory to `~`.
+- Conversions replace the output atomically, preserve the source and any existing output on error or cancellation, and reject an input that aliases the output. If replacing stems fails partway, the original stems are restored. Text output folds the home directory to `~`.
+- `extract` runs FFmpeg strictly: audio that FFmpeg can only conceal fails instead of producing damaged stems.
 - Source separation is unfinished. `generate` currently encrypts its input without separating audio or applying `--bitrate`; use `encrypt` with prepared multichannel M4A audio.
-- The last Go revision is preserved on the `go-legacy` branch.
 
 # Installation
 
-Download the archive for your platform from the [latest release](https://github.com/alexgorbatchev/engine-stem-cli/releases/latest), replacing `vX.Y.Z` with its tag, and put the `engine-stem-cli` executable on `PATH`. Releases cover Linux, macOS, and Windows on amd64 and arm64, with SHA-256 checksums.
+Install Blood 0.0.28 and build the executable, or download a release archive for your platform.
 
 ```bash
-# macOS (Apple Silicon)
-mkdir -p ~/.local/bin
-curl -fL https://github.com/alexgorbatchev/engine-stem-cli/releases/download/vX.Y.Z/engine-stem-cli_vX.Y.Z_darwin_arm64.tar.gz | tar -xz -C ~/.local/bin engine-stem-cli
+# Install Blood 0.0.28 (macOS arm64 or Linux x86_64), then:
+just setup
+just build
+```
+
+Releases provide `engine-stem-cli` binaries for macOS arm64 and Linux x86_64 with SHA-256 checksums. Download the archive for your platform from the [latest release](https://github.com/alexgorbatchev/engine-stem-cli/releases/latest) and put the `engine-stem-cli` executable on `PATH`.
+
+Additional commands:
+
+```bash
+engine-stem-cli skill              # print the agent skill install command
+engine-stem-cli skill install DIR  # install the agent skill into DIR
+engine-stem-cli completion SHELL   # print a completion script (bash, zsh, fish, elvish, powershell)
 ```
 
 # Setup

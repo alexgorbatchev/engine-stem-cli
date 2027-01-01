@@ -1,0 +1,132 @@
+namespace engine_stem_cli
+
+priv const skill_repository: str = "alexgorbatchev/engine-stem-cli"
+priv const skill_branch: str = "main"
+priv const cli_name: str = "engine-stem-cli"
+
+/// A boolean flag. Every command shows its own help flag and accepts the two global flags.
+priv fn flag(id: str, short: str, help: str) -> cli_command_kit.TreeParam {
+    cli_command_kit.TreeParam { id: id.clone(), short: short.clone(), long: id.clone(), help: help.clone(), default: .Some("false") }
+}
+
+priv fn verbose_flag() -> cli_command_kit.TreeParam {
+    cli_command_kit.TreeParam { id: "verbose", long: "verbose", help: "Enable verbose diagnostic logging", default: .Some("false"), global: true }
+}
+
+priv fn quiet_flag() -> cli_command_kit.TreeParam {
+    cli_command_kit.TreeParam { id: "quiet", short: "q", long: "quiet", help: "Suppress non-error output", default: .Some("false"), global: true }
+}
+
+priv fn help_flag(help: str) -> cli_command_kit.TreeParam {
+    cli_command_kit.TreeParam { id: "help", short: "h", long: "help", help: help.clone() }
+}
+
+priv fn operand(id: str, value_name: str, required: bool, help: str) -> cli_command_kit.TreeParam {
+    cli_command_kit.TreeParam { id: id.clone(), value_name: value_name.clone(), kind: "path", required, help: help.clone() }
+}
+
+priv fn path_option(id: str, help: str) -> cli_command_kit.TreeParam {
+    cli_command_kit.TreeParam { id: id.clone(), short: "o", long: id.clone(), value_name: "path", kind: "path", help: help.clone() }
+}
+
+/// The parameters `decrypt` and `encrypt` share after their operands.
+priv fn conversion_params(move operands: Vec<cli_command_kit.TreeParam>) -> Vec<cli_command_kit.TreeParam> {
+    operands.push(path_option("output", "Explicit output file path"))
+    operands.push(flag("force", "f", "Overwrite existing output file"))
+    operands.push(verbose_flag())
+    operands.push(quiet_flag())
+    operands.push(help_flag("Print help"))
+    operands
+}
+
+priv fn command(name: str, about: str, move params: Vec<cli_command_kit.TreeParam>) -> cli_command_kit.TreeCommand {
+    cli_command_kit.TreeCommand { name: name.clone(), about: about.clone(), params }
+}
+
+/// The released command tree, in the released display order.
+priv fn interface() -> cli_command_kit.Tree {
+    let commands: Vec<cli_command_kit.TreeCommand> = []
+    commands.push(command(cli_name, "Engine DJ stems audio file utility", [
+        cli_command_kit.TreeParam { id: "version", short: "v", long: "version", help: "Show version and build information", default: .Some("false"), exclusive: true },
+        verbose_flag(),
+        quiet_flag(),
+        help_flag("Print help"),
+    ]))
+    commands.push(command("info", "Inspect audio file metadata and stem properties", [
+        operand("input", "file", true, "Container to inspect"),
+        cli_command_kit.TreeParam { id: "json", long: "json", help: "Output metadata in JSON format", default: .Some("false") },
+        verbose_flag(),
+        quiet_flag(),
+        help_flag("Print help"),
+    ]))
+    commands.push(command("decrypt", "Decrypt an Engine DJ .stems file to standard audio format", conversion_params([
+        operand("input", "input.stems", true, "Encrypted container"),
+        operand("destination", "output.m4a", false, "Destination; defaults to the input name with .m4a"),
+    ])))
+    commands.push(command("encrypt", "Encrypt an 8-channel audio file to Engine DJ .stems format", conversion_params([
+        operand("input", "input.m4a", true, "Prepared multichannel container"),
+        operand("destination", "output.stems", false, "Destination; defaults to the input name with .stems"),
+    ])))
+    commands.push(command("extract", "Extract 4 stereo stems (vocals, drums, bass, other) via FFmpeg", [
+        operand("input", "file", true, "Container to split"),
+        operand("destination", "output-dir", false, "Directory; defaults to <input-name>-stems in the working directory"),
+        path_option("output-dir", "Output directory for stems"),
+        cli_command_kit.TreeParam { id: "format", long: "format", value_name: "format", kind: "string", help: "Output audio format (wav or m4a)", default: .Some("wav"), allow_empty: true },
+        verbose_flag(),
+        cli_command_kit.TreeParam { id: "dry-run", long: "dry-run", help: "Print FFmpeg command without executing", default: .Some("false") },
+        quiet_flag(),
+        help_flag("Print help"),
+    ]))
+    commands.push(command("generate", "Generate an Engine DJ .stems file from a source audio track", [
+        operand("input", "input-track", true, "Prepared multichannel container"),
+        operand("destination", "output.stems", false, "Destination; defaults to the input name with .stems"),
+        path_option("output", "Explicit output .stems file path"),
+        cli_command_kit.TreeParam { id: "model", short: "m", long: "model", value_name: "path", kind: "path", help: "Path to ONNX model file (.onnx)" },
+        verbose_flag(),
+        cli_command_kit.TreeParam { id: "bitrate", short: "b", long: "bitrate", value_name: "rate", kind: "string", help: "Total AAC audio bitrate (accepted but not applied)", default: .Some("640k"), allow_empty: true },
+        quiet_flag(),
+        flag("force", "f", "Overwrite existing output file"),
+        cli_command_kit.TreeParam { id: "dry-run", long: "dry-run", help: "Print generation pipeline summary without executing", default: .Some("false") },
+        help_flag("Print help"),
+    ]))
+    let skill = commands.len()
+    commands.push(command("skill", "Print instructions or install the agent skill", [verbose_flag(), quiet_flag(), help_flag("Print help")]))
+    commands.push(cli_command_kit.TreeCommand {
+        name: "install",
+        about: "Install the agent skill in a target directory",
+        long_about: "Use Git to download the skill and its companion files. Create the target directory if needed. Fail if it already contains an entry named after the skill.",
+        parent: skill,
+        params: [
+            operand("dir", "dir", true, "Parent directory for the installed skill"),
+            verbose_flag(),
+            quiet_flag(),
+            help_flag("Print help (see more with '--help')"),
+        ],
+    })
+    commands.push(command("completion", "Generate a shell completion script", [
+        cli_command_kit.TreeParam { id: "shell", value_name: "shell", kind: "value", required: true, help: "Shell to generate a completion script for", choices: ["bash", "elvish", "fish", "powershell", "zsh"] },
+        verbose_flag(),
+        quiet_flag(),
+        help_flag("Print help"),
+    ]))
+    cli_command_kit.Tree { commands, skill: true }
+}
+
+priv fn skill_source() -> cli_command_kit.SkillSource {
+    cli_command_kit.SkillSource { repository: skill_repository.clone(), branch: skill_branch.clone() }
+}
+
+priv fn skill_instructions() -> str {
+    cli_command_kit.skill_instructions(skill_source(), cli_name)
+}
+
+priv fn install_skill(directory: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CommandError } {
+    if std.sys.which("git", .AllowScripts).is_none() {
+        fail CommandError { reason: "cannot run Git: ${os_error(.NotFound)}" }
+    }
+    try { cli_command_kit.install_skill(skill_source(), cli_name, directory)? } catch {
+        cli_command_kit.SetupError { message } => fail CommandError { reason: message.clone() },
+        cli_command_kit.InstallError { message } => fail CommandError { reason: message.clone() },
+        std.sys.IoError { kind, .. } => fail CommandError { reason: os_error(kind) },
+    }
+}

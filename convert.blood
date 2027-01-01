@@ -1,0 +1,238 @@
+namespace engine_stem_cli
+
+priv const app_path_variable: str = "ENGINE_DJ_APP_PATH"
+priv const installed_binaries: [str; 2] = [
+    "/Applications/Engine DJ.app/Contents/MacOS/OfflineAnalyzer",
+    "/Applications/Engine DJ.app/Contents/MacOS/Engine DJ",
+]
+
+/// The direction of a whole-file conversion.
+@derive(Copy, Eq, Show)
+priv enum Conversion {
+    Decrypt,
+    Encrypt,
+}
+
+/// Where a command's progress lines go and how they look.
+@derive(Copy)
+priv struct Reporter {
+    agent: bool,
+    quiet: bool,
+    verbose: bool,
+}
+
+priv fn report_status(reporter: Reporter, label: str, text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !reporter.quiet {
+        std.sys.Stdio.write_out(if reporter.agent { "$label: $text\n" } else { "[$label] $text\n" })?
+    }
+}
+
+priv fn report_detail(reporter: Reporter, text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if reporter.verbose {
+        std.sys.Stdio.write_out("$text\n")?
+    }
+}
+
+/// Quotes a path for an error message, escaping characters that would break the line.
+priv fn quoted(path: str) -> str {
+    let shown = path.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    "\"$shown\""
+}
+
+/// The system's text for a failure, with its error number when it has one.
+priv fn os_error(kind: std.sys.IoKind) -> str {
+    let code: Option<i32> = match kind {
+        .NotFound => .Some(std.os.ENOENT),
+        .Denied => .Some(std.os.EACCES),
+        .NotPermitted => .Some(std.os.EPERM),
+        .Exists => .Some(std.os.EEXIST),
+        .NotDir => .Some(std.os.ENOTDIR),
+        .IsDir => .Some(std.os.EISDIR),
+        .Invalid => .Some(std.os.EINVAL),
+        .NotEmpty => .Some(std.os.ENOTEMPTY),
+        .TimedOut => .Some(std.os.ETIMEDOUT),
+        .BrokenPipe => .Some(std.os.EPIPE),
+        .WouldBlock => .Some(std.os.EAGAIN),
+        .Other { code } => .Some(code),
+        .UnexpectedEof => .None,
+    }
+    let text = kind.message()
+    if code is .Some(number) { "$text (os error $number)" } else { text }
+}
+
+priv fn failed(action: str, kind: std.sys.IoKind) -> CommandError {
+    CommandError { reason: "$action: ${os_error(kind)}" }
+}
+
+priv fn read_cipher(path: str) -> engine_stems_blood.Cipher needs { std.sys.Fs } fails { CommandError } {
+    try {
+        engine_stems_blood.Cipher.from_engine_binary(std.sys.Fs.read(path)?)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail CommandError { reason: "reading binary ${quoted(path)}: ${os_error(kind)}" },
+        engine_stems_blood.UnsupportedBinary { reason } => fail CommandError { reason: "extracting key from ${quoted(path)}: $reason" },
+    }
+}
+
+/// Reads the cipher from the first Engine DJ binary that supplies one, starting with `selected`.
+/// Only a rejected selection explains itself; a missing default installation needs no detail.
+priv fn find_cipher(selected: str, installed: [str]) -> engine_stems_blood.Cipher needs { std.sys.Fs } fails { CommandError } {
+    let detail = ""
+    if selected != "" {
+        match (try read_cipher(selected)) {
+            .Ok(cipher) => return cipher,
+            .Err(error) => { detail = " ($app_path_variable: ${error.reason})"; },
+        }
+    }
+    for path in installed {
+        if (try read_cipher(path)) is .Ok(cipher) {
+            return cipher
+        }
+    }
+    fail CommandError { reason: "Engine DJ Desktop installation not found: please install Engine DJ Desktop or set $app_path_variable$detail" }
+}
+
+/// Fails with `stopped` once a signal has arrived, before the next sample is converted.
+priv fn keep_going(signals: std.sys.SignalWatcher, stopped: CommandError)
+    needs { std.sys.Signals } fails { CommandError }
+{
+    try { check_signal(signals, stopped)? } catch {
+        std.sys.IoError { kind, .. } => fail failed("checking for a signal", kind),
+        error => fail error,
+    }
+}
+
+priv fn sample_table(samples: u64, chunks: u64) -> str {
+    let noun = if chunks == 1 { "chunk" } else { "chunks" }
+    "Sample table: $samples samples across $chunks $noun"
+}
+
+/// Converts a container held in memory. Failures are described without the file they came from.
+priv fn convert_audio(conversion: Conversion, data: [u8], reporter: Reporter, signals: std.sys.SignalWatcher, stopped: CommandError)
+    -> std.bytes.Bytes
+    needs { std.sys.Env, std.sys.Fs, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError, engine_stems_blood.BadContainer, CommandError }
+{
+    // The container is checked before the installation, so a bad file never needs Engine DJ.
+    let layout = engine_stems_blood.read_layout(data)?
+    report_detail(reporter, sample_table(layout.sample_count, layout.chunk_count))?
+    let selected = std.sys.Env.var(app_path_variable) ?? ""
+    let cipher = try { find_cipher(selected, installed_binaries)? } catch {
+        CommandError { reason, .. } => fail CommandError { reason: "initializing cipher: $reason" },
+    }
+    let converted = match conversion {
+        .Decrypt => layout.decrypt<CommandError>(data, cipher) { => keep_going(signals, stopped)? }?,
+        .Encrypt => layout.encrypt<CommandError>(data, cipher) { => keep_going(signals, stopped)? }?,
+    }
+    let change = match conversion {
+        .Decrypt => "Stripped",
+        .Encrypt => "Added",
+    }
+    report_detail(reporter, "$change ${converted.padding_bytes} bytes of PKCS#7 padding")?
+    converted.bytes
+}
+
+/// Replaces a recognized extension, or appends one to any other name.
+priv fn default_output(path: str, conversion: Conversion) -> str {
+    let source = std.path.OsPath.from_str(path)
+    let extension = std.text.from_utf8_lossy(source.extension() ?? "")
+    let (recognized, added) = match (conversion, std.text.ascii_lower_str(extension)) {
+        (.Decrypt, "stems") => (true, "m4a"),
+        (.Decrypt, _) => (false, "m4a"),
+        (.Encrypt, "m4a" | "mp4") => (true, "stems"),
+        (.Encrypt, _) => (false, "stems"),
+    }
+    if recognized {
+        return "${path[..path.len() - extension.len()]}$added"
+    }
+    "$path.$added"
+}
+
+/// Metadata of the file a path names after following links, or `.None` when it cannot be read.
+priv fn followed(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok()
+}
+
+priv fn check_paths(source: str, destination: str, force: bool) needs { std.sys.Fs } fails { CommandError } {
+    let missing = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(source))?; false } catch {
+        std.sys.IoError { kind, .. } => kind == .NotFound,
+    }
+    if missing {
+        fail CommandError { reason: "input file ${quoted(source)} does not exist" }
+    }
+    if !force && followed(destination).is_some() {
+        fail CommandError { reason: "output file ${quoted(destination)} already exists (use --force / -f to overwrite)" }
+    }
+}
+
+/// Writes a sibling file and renames it over `destination`, so the destination only ever holds its
+/// old contents or all of the new ones. A replaced file keeps its permissions.
+priv fn publish_file(destination: str, bytes: [u8], replaced: Option<std.sys.Stat>, signals: std.sys.SignalWatcher, stopped: CommandError)
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError, CommandError }
+{
+    let target = destination.clone()
+    if replaced.is_some() {
+        // Replace what a symbolic link names, not the link.
+        target = try { std.sys.Fs.resolve(destination)? } catch { std.sys.IoError { kind, .. } => fail failed("resolving output file", kind) }
+    }
+    let staged = try { std.sys.AtomicFile.create(target, 0o644)? } catch { std.sys.IoError { kind, .. } => fail failed("creating output file", kind) }
+    let (temporary, file) = std.sys.AtomicFile.into_parts(move staged)
+    defer std.sys.Fs.close_quiet(move file)
+    errdefer discard(temporary)
+    if replaced is .Some(old) {
+        try { std.os.fchmod(file.borrow().raw_fd(), (old.mode & 0o7777).to_u32())? } catch {
+            std.os.Errno { code } => fail failed("setting output file permissions", std.sys.io_of(code, target).kind),
+        }
+    }
+    try { std.sys.Fs.write_all(file, bytes)? } catch { std.sys.IoError { kind, .. } => fail failed("writing output file", kind) }
+    try { std.sys.Fs.sync(file, .Stable)? } catch { std.sys.IoError { kind, .. } => fail failed("syncing output file", kind) }
+    check_signal(signals, stopped)?
+    try { std.sys.Fs.rename_os(temporary, std.path.OsPath.from_str(target))? } catch {
+        std.sys.IoError { kind, .. } => fail failed("publishing output file", kind),
+    }
+}
+
+priv fn discard(path: std.path.OsPath) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try { std.sys.Fs.remove_os(path)? } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("Could not remove ${display_path(path.display_safe())}: ${kind.message()}"),
+    }
+}
+
+/// Reads `source`, converts it, and publishes the result at `destination`.
+priv fn transform(conversion: Conversion, source: str, destination: str, reporter: Reporter, signals: std.sys.SignalWatcher, stopped: CommandError)
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError, engine_stems_blood.BadContainer, CommandError }
+{
+    let done = match conversion {
+        .Decrypt => "decrypted",
+        .Encrypt => "encrypted",
+    }
+    let replaced = followed(destination)
+    if replaced is .Some(old) && followed(source) is .Some(input) && old.file_id() == input.file_id() {
+        fail CommandError { reason: "input and output refer to the same file" }
+    }
+    let data = try { std.sys.Fs.read(source)? } catch { std.sys.IoError { kind, .. } => fail failed("reading input ${quoted(source)}", kind) }
+    report_detail(reporter, "Reading input: ${display_path(source)} (${data.len()} bytes)")?
+    let converted = convert_audio(conversion, data, reporter, signals, stopped)?
+    publish_file(destination, converted.view_of(), replaced, signals, stopped)?
+    report_detail(reporter, "Wrote $done output: ${display_path(destination)} (${converted.len()} bytes)")?
+}
+
+priv fn convert(conversion: Conversion, source: str, output: str, force: bool, reporter: Reporter)
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError, engine_stems_blood.BadContainer, CommandError }
+{
+    let stopped = CommandError { reason: "conversion cancelled", exit_code: 130 }
+    let destination = if output == "" { default_output(source, conversion) } else { output.clone() }
+    let (action, done) = match conversion {
+        .Decrypt => ("Decrypting", "decrypted"),
+        .Encrypt => ("Encrypting", "encrypted"),
+    }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer close_signals(move signals)
+    check_paths(source, destination, force)?
+    report_status(reporter, "INFO", "$action ${display_path(source)} -> ${display_path(destination)}...")?
+
+    transform(conversion, source, destination, reporter, signals, stopped)?
+    report_status(reporter, "OK", "Successfully $done to ${display_path(destination)}")?
+}

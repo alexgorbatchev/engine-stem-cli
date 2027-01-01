@@ -1,0 +1,406 @@
+namespace engine_stem_cli
+
+priv const stem_names: [str; 4] = ["vocals", "drums", "bass", "other"]
+priv const channel_split: str = "[0:a:0]channelmap=map=0|1:channel_layout=stereo[s1];[0:a:0]channelmap=map=2|3:channel_layout=stereo[s2];[0:a:0]channelmap=map=4|5:channel_layout=stereo[s3];[0:a:0]channelmap=map=6|7:channel_layout=stereo[s4]"
+
+/// A failure whose text is ready to show.
+@derive(Show)
+priv struct CommandError {
+    reason: str,
+    exit_code: u8 = 1,
+}
+
+priv struct StemDestination {
+    directory: str,
+    format: str,
+}
+
+priv fn output_directory(path: str, override_path: str) -> str {
+    if override_path != "" {
+        return override_path.clone()
+    }
+    let source = std.path.OsPath.from_str(path)
+    let name = std.text.from_utf8_lossy(source.file_stem() ?? "audio")
+    "$name-stems"
+}
+
+priv fn stem_path(directory: str, name: str, format: str) -> str {
+    std.path.join(directory, "$name.$format")
+}
+
+priv fn ffmpeg_args(path: str, directory: str, format: str, verbose: bool) -> Vec<str> {
+    let argv = Vec.new()
+    let level = if verbose { "info" } else { "error" }
+    let inputs = [
+        "ffmpeg", "-y", "-nostdin", "-nostats", "-hide_banner", "-loglevel", level,
+        "-xerror", "-err_detect", "explode", "-protocol_whitelist", "file", "-f", "mov",
+        "-enable_drefs", "0", "-i", path.clone(), "-filter_complex", channel_split,
+    ]
+    for arg in inputs {
+        argv.push(arg.clone())
+    }
+    for index in 0..stem_names.len() {
+        argv.push("-map")
+        argv.push("[s${index + 1}]")
+        argv.push(stem_path(directory, stem_names[index], format))
+    }
+    argv
+}
+
+priv fn shell_command(args: [str]) -> str {
+    let quoted = Vec.new()
+    for arg in args {
+        let escaped = std.text.replace(arg, "'", "'\"'\"'")
+        quoted.push("'$escaped'")
+    }
+    std.text.join(quoted, " ")
+}
+
+priv fn check_destination(source: str, destination: str) needs { std.sys.Fs } fails { std.sys.IoError, CommandError } {
+    if !std.sys.Fs.exists(destination)? {
+        return
+    }
+    let target = std.sys.Fs.stat(destination)?
+    if target.kind != .File {
+        fail CommandError { reason: "output path is not a regular file: $destination" }
+    }
+    let input = std.sys.Fs.stat(source)?
+    if input.file_id() == target.file_id() {
+        fail CommandError { reason: "input and output refer to the same file: $destination" }
+    }
+}
+
+priv fn cancelled() -> CommandError {
+    CommandError { reason: "extraction cancelled", exit_code: 130 }
+}
+
+/// Fails with `stopped` once SIGINT or SIGTERM has arrived.
+priv fn check_signal(signals: std.sys.SignalWatcher, stopped: CommandError)
+    needs { std.sys.Signals } fails { std.sys.IoError, CommandError }
+{
+    if std.sys.Signals.try_recv(signals)?.is_some() {
+        fail stopped.clone()
+    }
+}
+
+priv fn close_signals(move signals: std.sys.SignalWatcher) needs { std.sys.Signals, std.sys.Stdio } {
+    try { std.sys.Signals.close(move signals)? } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("Could not close signal watcher: ${kind.message()}"),
+    }
+}
+
+priv const poll_ns: u64 = 25_000_000
+priv const decoder_timeout_ns: u64 = 1800_000_000_000
+priv const output_limit: u64 = 1024 * 1024
+
+priv fn run_decoder(command: std.sys.Command, signals: std.sys.SignalWatcher) -> (std.sys.Exit, str)
+    needs { std.sys.Clock, std.sys.Process, std.sys.Signals }
+    fails { std.sys.IoError, CommandError }
+{
+    check_signal(signals, cancelled())?
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.own_group = true
+    let child = std.sys.spawn_io(command, options)?
+    defer std.sys.IoChild.abort(move child)
+    let stdout = std.bytes.Bytes.new()
+    let stderr = std.bytes.Bytes.new()
+    let stdout_eof = false
+    let stderr_eof = false
+    let started = std.sys.Clock.now()
+    let exited: Option<u64> = .None
+    loop {
+        check_signal(signals, cancelled())?
+        let now = std.sys.Clock.now()
+        if now - started >= decoder_timeout_ns {
+            fail CommandError { reason: "FFmpeg timed out" }
+        }
+        if !stdout_eof {
+            stdout_eof = try { child.read_stdout_within(mut stdout, poll_ns)? == 0 } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => false,
+                error => fail error,
+            }
+        }
+        if !stderr_eof {
+            stderr_eof = try { child.read_stderr_within(mut stderr, if stdout_eof { poll_ns } else { 0 })? == 0 } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => false,
+                error => fail error,
+            }
+        }
+        if stdout.len() + stderr.len() > output_limit {
+            fail CommandError { reason: "FFmpeg produced too much output" }
+        }
+        let drained = stdout_eof && stderr_eof
+        let status = if drained { child.wait_within(poll_ns)? } else { child.try_wait()? }
+        if status is .Some(exit) {
+            if drained {
+                check_signal(signals, cancelled())?
+                return (exit, std.bytes.Bytes.into_str_lossy(move stderr))
+            }
+            let first_exit = exited ?? now
+            exited = .Some(first_exit)
+            if now - first_exit >= 200_000_000 {
+                fail CommandError { reason: "An FFmpeg subprocess held its output streams open after exit" }
+            }
+        }
+    }
+}
+
+priv fn lock_publication(lock: std.os.Fd, signals: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Signals } fails { std.sys.IoError, CommandError }
+{
+    loop {
+        check_signal(signals, cancelled())?
+        let acquired = try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?; true } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => false,
+            error => { check_signal(signals, cancelled())?; fail error },
+        }
+        if acquired {
+            return
+        }
+        if std.sys.Signals.wait(signals, .Some(poll_ns))?.is_some() {
+            fail cancelled()
+        }
+    }
+}
+
+priv fn validate_staging(scratch: str, format: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, CommandError }
+{
+    for name in stem_names {
+        let stats = std.sys.Fs.lstat(stem_path(scratch, name, format))?
+        if stats.kind != .File || stats.len == 0 {
+            fail CommandError { reason: "FFmpeg did not write the $name stem" }
+        }
+    }
+    if std.sys.Fs.list(scratch)?.len() != stem_names.len() {
+        fail CommandError { reason: "FFmpeg wrote unexpected staged files" }
+    }
+}
+
+priv fn rollback_stems(backup: str, destination: StemDestination, backed_up: [bool; 4], published: u64)
+    -> bool needs { std.sys.Fs }
+{
+    let restored = true
+    for offset in 0..stem_names.len() {
+        let index = stem_names.len() - 1 - offset
+        let name = stem_names[index]
+        let target = stem_path(destination.directory, name, destination.format)
+        try {
+            if backed_up[index] {
+                std.sys.Fs.rename(stem_path(backup, name, destination.format), target)?
+            } else if index < published {
+                std.sys.Fs.remove(target)?
+            }
+        } catch {
+            std.sys.IoError { .. } => { restored = false; },
+        }
+    }
+    restored
+}
+
+priv fn replace_stems(scratch: str, parent: str, destination: StemDestination, signals: std.sys.SignalWatcher)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Signals } fails { std.sys.IoError, CommandError }
+{
+    // Keep originals outside the decoder's staging directory. A failed restoration
+    // must leave them available even when the decoder staging is cleaned up.
+    let backups = std.r#test.TempDir.new_in(parent, ".engine-stem-cli-backup-")?
+    let backup = backups.path()
+    let backed_up = [false; 4]
+    let published = 0u64
+    try {
+        for index in 0..stem_names.len() {
+            check_signal(signals, cancelled())?
+            let name = stem_names[index]
+            let target = stem_path(destination.directory, name, destination.format)
+            if std.sys.Fs.exists(target)? {
+                std.sys.Fs.rename(target, stem_path(backup, name, destination.format))?
+                backed_up[index] = true
+            }
+            std.sys.Fs.rename(stem_path(scratch, name, destination.format), target)?
+            published += 1
+        }
+        check_signal(signals, cancelled())?
+    } catch {
+        error => {
+            if !rollback_stems(backup, destination, backed_up, published) {
+                let retained = std.r#test.TempDir.keep(move backups)
+                fail CommandError { reason: "Could not fully restore existing stems. Check the output directory and recover any remaining originals from ${display_path(retained)}" }
+            }
+            std.r#test.TempDir.close_quiet(move backups)
+            fail error
+        },
+    }
+    std.r#test.TempDir.close_quiet(move backups)
+}
+
+priv fn publish_stems(source: str, scratch: str, destination: StemDestination, signals: std.sys.SignalWatcher)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Signals } fails { std.sys.IoError, CommandError }
+{
+    let out = destination.directory
+    let parent = std.path.parent(out) ?? "."
+    let lock = std.sys.Fs.open(parent, .Read)?
+    defer std.sys.Fs.close_quiet(move lock)
+    lock_publication(lock, signals)?
+    if !std.sys.Fs.exists(out)? {
+        check_signal(signals, cancelled())?
+        std.sys.Fs.rename(scratch, out)?
+        return
+    }
+    if std.sys.Fs.stat(out)?.kind != .Dir {
+        fail CommandError { reason: "output path is not a directory: $out" }
+    }
+    for name in stem_names {
+        check_destination(source, stem_path(out, name, destination.format))?
+    }
+    replace_stems(scratch, parent, destination, signals)?
+}
+
+/// What `extract` was asked to write.
+priv struct Extraction {
+    /// The directory as given, for messages.
+    shown: str,
+    out: str,
+    format: str,
+}
+
+priv fn print_invocation(audio: str, request: Extraction, reporter: Reporter) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let args = ffmpeg_args(audio, request.out, request.format, reporter.verbose)
+    let title = if reporter.agent { "dry_run: " } else { "Dry run - FFmpeg command:\n" }
+    std.sys.Stdio.write_out("$title${shell_command(args.view_of())}\n")?
+}
+
+/// Refuses outputs that are the input. An unusable output directory is reported later, where the
+/// released CLI reports it.
+priv fn check_outputs(source: str, request: Extraction) needs { std.sys.Fs } fails { std.sys.IoError, CommandError } {
+    if !is_directory(request.out) { return }
+    for name in stem_names {
+        check_destination(source, stem_path(request.out, name, request.format))?
+    }
+}
+
+priv fn is_directory(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) {
+        .Ok(found) => found.kind == .Dir,
+        .Err(_) => false,
+    }
+}
+
+/// Creates the output directory's parent, failing as creating the directory itself would.
+priv fn prepare_parent(request: Extraction, parent: str) needs { std.sys.Fs } fails { CommandError } {
+    let refused: Option<std.sys.IoKind> = match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(request.out))) {
+        .Ok(found) => if found.kind == .Dir { .None } else { .Some(.Exists) },
+        .Err(error) => if error.kind == .NotFound { .None } else { .Some(error.kind) },
+    }
+    let action = "creating output directory ${quoted(request.shown)}"
+    if refused is .Some(kind) {
+        fail failed(action, kind)
+    }
+    try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { kind, .. } => fail failed(action, kind) }
+}
+
+/// Splits the clear `audio` into stems. `source` is the file the user named, which the outputs must
+/// not replace.
+priv fn split_stems(audio: str, source: str, request: Extraction, reporter: Reporter, signals: std.sys.SignalWatcher)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError, CommandError }
+{
+    if std.sys.which("ffmpeg", .AllowScripts).is_none() {
+        if !reporter.agent {
+            std.sys.Stdio.eprintln("To extract stems manually, run:\n  ${shell_command(ffmpeg_args(audio, request.out, request.format, reporter.verbose).view_of())}")
+        }
+        fail CommandError { reason: "FFmpeg executable not found in PATH: cannot find binary path" }
+    }
+    let parent = std.path.parent(request.out) ?? "."
+    prepare_parent(request, parent)?
+    let staging = std.r#test.TempDir.new_in(parent, ".engine-stem-cli-")?
+    defer std.r#test.TempDir.close_quiet(move staging)
+    let scratch = staging.path()
+    let args = ffmpeg_args(audio, scratch, request.format, reporter.verbose)
+    let command = std.sys.argv_command(args)
+    report_status(reporter, "INFO", "Extracting stems into ${display_path(request.shown)}/...")?
+    let (status, diagnostic) = run_decoder(command, signals)?
+    if status is .Signal { number: 2 } || status is .Signal { number: 15 } {
+        fail cancelled()
+    }
+    if status != (.Code { code: 0 }) {
+        let details = if reporter.verbose { diagnostic.trim() } else {
+            let pair = diagnostic.split_once("\n") ?? std.text.Pair { before: diagnostic.clone(), after: "" }
+            pair.before.trim()
+        }
+        fail CommandError { reason: "FFmpeg could not decode clear stem audio: $details" }
+    }
+    if reporter.verbose && !diagnostic.is_empty() {
+        std.sys.Stdio.eprintln(diagnostic.trim_end())
+    }
+    validate_staging(scratch, request.format)?
+    publish_stems(source, scratch, StemDestination { directory: request.out.clone(), format: request.format.clone() }, signals)?
+    if !reporter.quiet {
+        report_status(reporter, "OK", "Successfully extracted stems:")?
+        let bullet = if reporter.agent { "*" } else { "  -" }
+        for name in stem_names {
+            let shown_path = display_path(stem_path(request.shown, name, request.format))
+            std.sys.Stdio.write_out("$bullet $shown_path\n")?
+        }
+    }
+}
+
+/// Decrypts `data` into `audio`, which only the current user can read.
+priv fn decrypt_for_extraction(path: str, data: [u8], audio: str, reporter: Reporter, signals: std.sys.SignalWatcher)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError, CommandError }
+{
+    report_status(reporter, "INFO", "Decrypting ${display_path(path)} for stem extraction...")?
+    report_detail(reporter, "Reading input: ${display_path(path)} (${data.len()} bytes)")?
+    let clear = try { convert_audio(.Decrypt, data, reporter, signals, cancelled())? } catch {
+        engine_stems_blood.BadContainer { reason } => fail CommandError { reason: "decrypting input: $reason" },
+        CommandError { reason, exit_code: 1 } => fail CommandError { reason: "decrypting input: $reason" },
+        error => fail error,
+    }
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(audio), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, clear.view_of())?
+    report_detail(reporter, "Wrote decrypted output: ${display_path(audio)} (${clear.len()} bytes)")?
+}
+
+priv fn extract(path: str, directory: str, requested: str, dry_run: bool, reporter: Reporter)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError, CommandError }
+{
+    let format = std.text.ascii_lower_str(requested)
+    if format != "wav" && format != "m4a" {
+        fail CommandError { reason: "invalid format ${quoted(requested)}: must be 'wav' or 'm4a'" }
+    }
+    let data = read_input(path)?
+    let metadata = try { engine_stems_blood.inspect(data.view_of())? } catch {
+        engine_stems_blood.BadContainer { reason } => fail CommandError { reason: "inspecting file: $reason" },
+    }
+    let encrypted = metadata.encryption == .Encrypted
+    let source = std.sys.Fs.resolve(path)?
+    let shown = output_directory(path, directory)
+    // A path that cannot be resolved is reported when its directory is created.
+    let out = try { std.sys.Fs.resolve(shown)? } catch { std.sys.IoError { .. } => shown.clone() }
+    let request = Extraction { out, shown, format: format.clone() }
+    if dry_run && !encrypted {
+        print_invocation(source, request, reporter)?
+        return
+    }
+
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer close_signals(move signals)
+    if !dry_run {
+        check_outputs(source, request)?
+    }
+    if !encrypted {
+        split_stems(source, source, request, reporter, signals)?
+        return
+    }
+    let decrypted = std.r#test.TempDir.with_prefix("engine-stem-cli-decrypted")?
+    defer std.r#test.TempDir.close_quiet(move decrypted)
+    let audio = decrypted.join("audio.m4a")?
+    decrypt_for_extraction(path, data.view_of(), audio, reporter, signals)?
+    if dry_run {
+        print_invocation(audio, request, reporter)?
+        return
+    }
+    split_stems(audio, source, request, reporter, signals)?
+}

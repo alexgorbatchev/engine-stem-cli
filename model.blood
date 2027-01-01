@@ -1,0 +1,171 @@
+namespace engine_stem_cli
+
+/// The name the released CLI loads ONNX Runtime by, on macOS and Linux alike.
+priv const runtime_library: str = "onnxruntime.so"
+/// The oldest ONNX Runtime minor version, and the API version, that the released CLI accepts.
+priv const runtime_api: u32 = 28
+
+// Positions of the functions used here in ONNX Runtime's C `OrtApi` table, which only ever grows.
+priv const ort_get_error_message: u64 = 2
+priv const ort_create_env: u64 = 3
+priv const ort_create_session: u64 = 7
+priv const ort_create_session_options: u64 = 10
+priv const ort_release_env: u64 = 92
+priv const ort_release_status: u64 = 93
+priv const ort_release_session: u64 = 95
+priv const ort_release_session_options: u64 = 100
+priv const ort_set_device_policy: u64 = 305
+priv const max_efficiency: i32 = 5
+
+priv extern service DynamicLoader {
+    fn dlopen(path: std.ffi.CStr, mode: i32) -> u64 = "dlopen"
+    fn dlsym(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+}
+
+@target(os: "macos")
+priv extern service ExecutablePath {
+    fn executable_path(@ptr mut path: [u8], mut size: u32) -> i32 = "_NSGetExecutablePath"
+}
+
+/// Calls through addresses read from the loaded library. A returned `u64` is a status pointer.
+priv extern service OrtCalls {
+    @indirect fn get_api_base(fp: u64) -> u64
+    @indirect fn get_version(fp: u64) -> u64
+    @indirect fn get_api(fp: u64, version: u32) -> u64
+    @indirect fn error_message(fp: u64, status: u64) -> u64
+    @indirect fn create_env(fp: u64, level: i32, name: std.ffi.CStr, mut env: u64) -> u64
+    @indirect fn create_options(fp: u64, mut options: u64) -> u64
+    @indirect fn set_device_policy(fp: u64, options: u64, policy: i32) -> u64
+    @indirect fn create_session(fp: u64, env: u64, path: std.ffi.CStr, options: u64, mut session: u64) -> u64
+    @indirect fn release(fp: u64, object: u64)
+}
+
+/// The running binary's path, or empty when the system does not report it.
+priv fn macos_executable() -> str needs { ExecutablePath, std.Unsafe } {
+    let buffer: Vec<u8> = Vec.filled(4096, 0u8)
+    let size = 4096u32
+    let status = ExecutablePath.executable_path(mut buffer.items.slice_mut(0, 4096), mut size)
+    if status != 0 { return "" }
+    let end = 0u64
+    while end < buffer.len() && buffer[end] != 0 { end += 1 }
+    std.text.from_utf8_lossy(buffer.view_of()[0..end])
+}
+
+priv fn executable_directory() -> str needs { ExecutablePath, std.sys.Fs, std.Unsafe } {
+    let binary = if std.os.target() is .MacOs {
+        macos_executable()
+    } else {
+        (try std.sys.Fs.resolve("/proc/self/exe")).ok() ?? ""
+    }
+    std.path.parent(binary) ?? ""
+}
+
+/// The word `index` places into a table of pointers.
+priv fn entry_at(table: u64, index: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u64>(table).read_at(index)
+}
+
+priv fn c_text(address: u64) -> str needs { std.Unsafe } {
+    let pointer = std.ffi.Ptr.from_raw<u8>(address)
+    let bytes: Vec<u8> = []
+    let at = 0u64
+    loop {
+        let byte = pointer.read_at(at)
+        if byte == 0 { break }
+        bytes.push(byte)
+        at += 1
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// The library's own log threshold, which `ORT_LOG` overrides.
+priv fn log_level(requested: str) -> i32 {
+    match requested {
+        "fatal" => 4,
+        "warning" => 2,
+        "info" => 1,
+        "verbose" => 0,
+        _ => 3,
+    }
+}
+
+priv fn supported_version(version: str) -> bool {
+    let parts = version.split(".")
+    if parts.len() < 2 { return false }
+    let minor = try { std.num.parse_u64(parts[1])? } catch {
+        std.Malformed { .. } | std.Overflow {} => 0u64,
+    }
+    minor >= runtime_api.to_u64()
+}
+
+/// Fails with the library's own message when `status` reports one, and releases it.
+priv fn checked(api: u64, status: u64, context: str) needs { OrtCalls, std.Unsafe } fails { CommandError } {
+    if status == 0 { return }
+    let message = c_text(OrtCalls.error_message(entry_at(api, ort_get_error_message), status))
+    OrtCalls.release(entry_at(api, ort_release_status), status)
+    fail CommandError { reason: "$context: $message" }
+}
+
+/// Opens and closes a model with the installed ONNX Runtime, as the released CLI does before it
+/// generates. Inference is not implemented.
+priv fn check_model(model: str)
+    needs { DynamicLoader, ExecutablePath, OrtCalls, std.sys.Env, std.sys.Fs, std.Unsafe }
+    fails { CommandError }
+{
+    let failed = "initializing ONNX session: initializing ONNX runtime environment"
+    provide { std.mem.Arena } {
+        let library = runtime_library.clone()
+        let directory = executable_directory()
+        if directory != "" {
+            let beside = std.path.join(directory, runtime_library)
+            if try { std.sys.Fs.exists(beside)? } catch { std.sys.IoError { .. } => false } {
+                library = beside
+            }
+        }
+        // RTLD_LAZY with RTLD_LOCAL, whose value differs between the two systems.
+        let mode = if std.os.target() is .MacOs { 5i32 } else { 1i32 }
+        let name = try { std.ffi.CStr.from_str(library)? } catch {
+            std.Malformed { .. } => fail CommandError { reason: "$failed: failed to load from `$library`: dlopen failed" },
+        }
+        // The library stays loaded: it owns threads and global state until the process ends.
+        let handle = DynamicLoader.dlopen(name, mode)
+        if handle == 0 {
+            fail CommandError { reason: "$failed: failed to load from `$library`: dlopen failed" }
+        }
+        let entry = DynamicLoader.dlsym(handle, c"OrtGetApiBase")
+        if entry == 0 {
+            fail CommandError { reason: "$failed: $library does not export `OrtGetApiBase`" }
+        }
+        // `OrtApiBase` holds `GetApi` and then `GetVersionString`.
+        let base = OrtCalls.get_api_base(entry)
+        let version = c_text(OrtCalls.get_version(entry_at(base, 1)))
+        if !supported_version(version) {
+            fail CommandError { reason: "$failed: ort 2.0.0-rc.15 is not compatible with the ONNX Runtime binary found at `$library`; expected version >= '1.$runtime_api.x', but got '$version'" }
+        }
+        let api = OrtCalls.get_api(entry_at(base, 0), runtime_api)
+        if api == 0 {
+            fail CommandError { reason: "$failed: ONNX Runtime does not provide API version $runtime_api" }
+        }
+
+        let env = 0u64
+        let level = log_level(std.sys.Env.var("ORT_LOG") ?? "")
+        checked(api, OrtCalls.create_env(entry_at(api, ort_create_env), level, c"default", mut env), failed)?
+        defer OrtCalls.release(entry_at(api, ort_release_env), env)
+
+        let creating = "initializing ONNX session: creating ONNX session for ${quoted(model)}"
+        let options = 0u64
+        checked(api, OrtCalls.create_options(entry_at(api, ort_create_session_options), mut options), creating)?
+        defer OrtCalls.release(entry_at(api, ort_release_session_options), options)
+        // A preference only: a runtime that refuses it still opens the model.
+        let refused = OrtCalls.set_device_policy(entry_at(api, ort_set_device_policy), options, max_efficiency)
+        if refused != 0 {
+            OrtCalls.release(entry_at(api, ort_release_status), refused)
+        }
+        let path = try { std.ffi.CStr.from_str(model)? } catch {
+            std.Malformed { .. } => fail CommandError { reason: "$creating: the path contains a NUL byte" },
+        }
+        let session = 0u64
+        checked(api, OrtCalls.create_session(entry_at(api, ort_create_session), env, path, options, mut session), creating)?
+        OrtCalls.release(entry_at(api, ort_release_session), session)
+    }
+}

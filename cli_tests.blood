@@ -1,0 +1,474 @@
+namespace engine_stem_cli
+
+test "info accepts JSON and a file name after the end-of-options marker" {
+    let result = parse(["info", "--json", "--", "-audio.m4a"])?
+    let .Info { path, json } = result else { assert false; return }
+    assert path == "-audio.m4a"
+    assert json
+}
+
+test "extraction respects the named output directory and case-insensitive format" {
+    let result = parse(["--quiet", "extract", "track.m4a", "positional", "-o", "named", "--format=M4A", "--dry-run"])?
+    let .Extract { path, directory, format, dry_run, quiet, .. } = result else { assert false; return }
+    assert path == "track.m4a"
+    assert directory == "named"
+    assert format == "M4A"
+    assert dry_run
+    assert quiet
+}
+
+test "extraction rejects empty input and misplaced flags" {
+    assert (try parse(["extract", "--dry-run"])) is .Err(_)
+    assert (try parse(["info", "track.m4a", "--dry-run"])) is .Err(_)
+    assert (try parse(["info", "track.m4a", "--json=false"])) is .Err(_)
+}
+
+test "dry-run paths are shell quoted even when they contain quotes" {
+    assert shell_command(["ffmpeg", "track's stems"]) == "'ffmpeg' 'track'\"'\"'s stems'"
+}
+
+test "publication restores replaced and missing stems when a later rename fails" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let out = std.path.join(root, "out")
+        let staged = std.path.join(root, "staged")
+        std.sys.Fs.create_dir(out)?
+        std.sys.Fs.create_dir(staged)?
+        std.sys.write_text(std.path.join(out, "vocals.wav"), "old vocals")?
+        std.sys.write_text(std.path.join(out, "bass.wav"), "old bass")?
+        std.sys.write_text(std.path.join(staged, "vocals.wav"), "new vocals")?
+        std.sys.write_text(std.path.join(staged, "drums.wav"), "new drums")?
+
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer close_signals(move signals)
+        let missing_stem = try {
+            replace_stems(staged, root, StemDestination { directory: out.clone(), format: "wav" }, signals)?
+            false
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => true,
+            error => fail error,
+        }
+        assert missing_stem
+
+        assert std.sys.Fs.read_text(std.path.join(out, "vocals.wav"))? == "old vocals"
+        assert std.sys.Fs.read_text(std.path.join(out, "bass.wav"))? == "old bass"
+        assert !std.sys.Fs.exists(std.path.join(out, "drums.wav"))?
+        assert std.sys.Fs.list(root)?.len() == 2
+    }
+}
+
+test "publication requires exactly four regular nonempty staged stems" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let scratch = temp.path()
+        for name in stem_names {
+            std.sys.write_text(stem_path(scratch, name, "wav"), "synthetic fixture")?
+        }
+        validate_staging(scratch, "wav")?
+        let extra = std.path.join(scratch, "unexpected.wav")
+        std.sys.write_text(extra, "unexpected")?
+        let unexpected = try {
+            validate_staging(scratch, "wav")?
+            false
+        } catch {
+            CommandError { reason, .. } => reason == "FFmpeg wrote unexpected staged files",
+            error => fail error,
+        }
+        assert unexpected
+
+        std.sys.Fs.remove(extra)?
+        let vocals = stem_path(scratch, "vocals", "wav")
+        std.sys.Fs.remove(vocals)?
+        std.sys.Fs.symlink(stem_path(scratch, "bass", "wav"), vocals)?
+        let invalid = try {
+            validate_staging(scratch, "wav")?
+            false
+        } catch {
+            CommandError { reason, .. } => reason == "FFmpeg did not write the vocals stem",
+            error => fail error,
+        }
+        assert invalid
+    }
+}
+
+test "decrypt accepts its output and flags in every documented form" {
+    let result = parse(["--verbose", "decrypt", "a.stems", "positional.m4a", "-fqo", "named.m4a"])?
+    let .Convert { conversion: .Decrypt, path, output, force, quiet, verbose } = result else { assert false; return }
+    assert path == "a.stems"
+    assert output == "named.m4a"
+    assert force && quiet && verbose
+    for args in [["-oout.m4a", "a.stems"], ["-o=out.m4a", "a.stems"], ["--output=out.m4a", "a.stems"], ["a.stems", "out.m4a"]] {
+        let short = parse(["decrypt", args[0].clone(), args[1].clone()])?
+        let .Convert { path, output, force, .. } = short else { assert false; return }
+        assert path == "a.stems"
+        assert output == "out.m4a"
+        assert !force
+    }
+    let literal = parse(["decrypt", "--", "-a.stems", "-b.m4a"])?
+    let .Convert { path, output, .. } = literal else { assert false; return }
+    assert path == "-a.stems"
+    assert output == "-b.m4a"
+}
+
+test "decrypt usage errors are rejected" {
+    let rejected: Vec<Vec<str>> = [
+        [], [""], ["a", ""], ["a", "b", "c"], ["a", "-o"], ["a", "-o", "-f"], ["a", "--output="], ["a", "-fx"], ["a", "--force=1"], ["a", "--json"],
+    ]
+    for rest in rejected {
+        let args: Vec<str> = ["decrypt"]
+        for arg in rest {
+            args.push(arg.clone())
+        }
+        assert (try parse(args)) is .Err(_)
+    }
+}
+
+test "decrypt replaces only a stems extension in the default output name" {
+    assert default_output("set/Track.stems", .Decrypt) == "set/Track.m4a"
+    assert default_output("Track.STEMS", .Decrypt) == "Track.m4a"
+    assert default_output("Track.v2.m4a", .Decrypt) == "Track.v2.m4a.m4a"
+    assert default_output("Track", .Decrypt) == "Track.m4a"
+    assert default_output(".stems", .Decrypt) == ".stems.m4a"
+    assert default_output("crate.stems/Track", .Decrypt) == "crate.stems/Track.m4a"
+}
+
+test "encrypt replaces only an m4a or mp4 extension in the default output name" {
+    assert default_output("set/Track.m4a", .Encrypt) == "set/Track.stems"
+    assert default_output("Track.MP4", .Encrypt) == "Track.stems"
+    assert default_output("Track.stems", .Encrypt) == "Track.stems.stems"
+    assert default_output("Track.wav", .Encrypt) == "Track.wav.stems"
+    assert default_output(".m4a", .Encrypt) == ".m4a.stems"
+    assert default_output("crate.m4a/Track", .Encrypt) == "crate.m4a/Track.stems"
+}
+
+test "encrypt takes the same arguments as decrypt " {
+    let result = parse(["--verbose", "encrypt", "a.m4a", "positional.stems", "-fqo", "named.stems"])?
+    let .Convert { conversion: .Encrypt, path, output, force, quiet, verbose } = result else { assert false; return }
+    assert path == "a.m4a"
+    assert output == "named.stems"
+    assert force && quiet && verbose
+    assert (try parse(["encrypt"])) is .Err(_)
+}
+
+priv fn missing_cipher(selected: str, installed: [str]) -> str needs { std.sys.Fs } {
+    match (try find_cipher(selected, installed)) {
+        .Ok(_) => "found",
+        .Err(error) => error.reason.clone(),
+    }
+}
+
+test "a missing installation names only the selected binary's problem" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let absent = temp.join("absent")?
+        let text = temp.join("notes.txt")?
+        std.sys.write_text(text, "This file is long enough to hold a Mach-O header but is not one.")?
+        let summary = "Engine DJ Desktop installation not found: please install Engine DJ Desktop or set ENGINE_DJ_APP_PATH"
+        let installed: [str; 2] = [absent.clone(), text.clone()]
+        assert missing_cipher("", installed) == summary
+        assert missing_cipher(absent, installed) == "$summary (ENGINE_DJ_APP_PATH: reading binary \"$absent\": No such file or directory (os error 2))"
+        assert missing_cipher(text, installed) == "$summary (ENGINE_DJ_APP_PATH: extracting key from \"$text\": parsing Engine DJ Mach-O binary: Unsupported Mach-O header)"
+    }
+}
+
+test "publishing a file keeps its permissions and follows links" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = temp.join("audio.m4a")?
+        let alias = temp.join("alias.m4a")?
+        std.sys.write_text(file, "old")?
+        std.sys.Fs.symlink(file, alias)?
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer close_signals(move signals)
+        // 0666 has bits that a usual umask would clear from a new file.
+        for mode in [0o600u32, 0o666, 0o755] {
+            let descriptor = std.sys.Fs.open(file, .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move descriptor)
+            std.os.fchmod(descriptor.borrow().raw_fd(), mode)?
+            publish_file(alias, "new $mode", followed(alias), signals, cancelled())?
+            assert std.sys.Fs.read_text(file)? == "new $mode"
+            assert (std.sys.Fs.stat(file)?.mode & 0o7777).to_u32() == mode
+        }
+        assert std.sys.Fs.lstat(alias)?.kind == .Symlink
+        assert std.sys.Fs.list(temp.path())?.len() == 2
+    }
+}
+
+test "a file that cannot be published leaves nothing behind" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let taken = temp.join("taken")?
+        std.sys.Fs.create_dir(taken)?
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer close_signals(move signals)
+        let reason = try { publish_file(taken, "audio", followed(taken), signals, cancelled())?; "published" } catch {
+            CommandError { reason, .. } => reason,
+            error => fail error,
+        }
+        assert reason == "publishing output file: Is a directory (os error 21)"
+        assert std.sys.Fs.list(temp.path())?.len() == 1
+    }
+}
+
+test "a signal that arrives before publication keeps the existing file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, std.os.Libc, std.sys.Signals.Test } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = temp.join("audio.m4a")?
+        std.sys.write_text(file, "old")?
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer close_signals(move signals)
+        std.sys.Signals.Test.inject(.Term)
+        let status = try { publish_file(file, "new", followed(file), signals, cancelled())?; 0u8 } catch {
+            CommandError { exit_code, .. } => exit_code,
+            error => fail error,
+        }
+        assert status == 130
+        assert std.sys.Fs.read_text(file)? == "old"
+        assert std.sys.Fs.list(temp.path())?.len() == 1
+    }
+}
+
+/// Pages and diagnostics copied from the released CLI.
+test "root help matches the released CLI for people and agents" {
+    assert cli_command_kit.tree_help(interface(), 0, .Human, 0) == r#"Engine DJ stems audio file utility
+
+Usage:
+  engine-stem-cli [OPTIONS] [COMMAND]
+
+Available Commands:
+├─ info <file>                            Inspect audio file metadata and stem properties
+├─ decrypt <input.stems> [output.m4a]     Decrypt an Engine DJ .stems file to standard audio format
+├─ encrypt <input.m4a> [output.stems]     Encrypt an 8-channel audio file to Engine DJ .stems format
+├─ extract <file> [output-dir]            Extract 4 stereo stems (vocals, drums, bass, other) via FFmpeg
+├─ generate <input-track> [output.stems]  Generate an Engine DJ .stems file from a source audio track
+├─ skill                                  Print instructions or install the agent skill
+│  ╰─ install <dir>                       Install the agent skill in a target directory
+╰─ completion <shell>                     Generate a shell completion script
+
+Flags:
+  -v, --version  Show version and build information (default: "false")
+  -h, --help     Print help
+
+Global Flags:
+  --verbose      Enable verbose diagnostic logging (default: "false")
+  -q, --quiet    Suppress non-error output (default: "false")
+
+Use "engine-stem-cli [command] --help" for more information about a command.
+"#
+    assert cli_command_kit.tree_help(interface(), 0, .Agent, 0) == r#"ALERT: Agents must read `AGENT=1 engine-stem-cli skill` before using this tool.
+command: engine-stem-cli
+summary: Engine DJ stems audio file utility
+usage: engine-stem-cli [OPTIONS] [COMMAND]
+subcommands:
+  - info <file>: Inspect audio file metadata and stem properties
+  - decrypt <input.stems> [output.m4a]: Decrypt an Engine DJ .stems file to standard audio format
+  - encrypt <input.m4a> [output.stems]: Encrypt an 8-channel audio file to Engine DJ .stems format
+  - extract <file> [output-dir]: Extract 4 stereo stems (vocals, drums, bass, other) via FFmpeg
+  - generate <input-track> [output.stems]: Generate an Engine DJ .stems file from a source audio track
+  - skill: Print instructions or install the agent skill
+    - install <dir>: Install the agent skill in a target directory
+  - completion <shell>: Generate a shell completion script
+flags:
+  -v, --version bool: Show version and build information (default: "false")
+  --verbose bool: Enable verbose diagnostic logging (default: "false")
+  -q, --quiet bool: Suppress non-error output (default: "false")
+  -h, --help bool: Print help
+"#
+}
+
+test "command help wraps to the terminal width as the released CLI does" {
+    let .Help { command } = parse(["extract", "--help"])? else { assert false; return }
+    assert cli_command_kit.tree_help(interface(), command, .Human, 40) == r#"Extract 4 stereo stems (vocals, drums,
+bass, other) via FFmpeg
+
+Usage:
+  engine-stem-cli extract [OPTIONS]
+  <file> [output-dir]
+
+Arguments:
+  <file>
+    Container to split
+  [output-dir]
+    Directory; defaults to
+    <input-name>-stems in the working
+    directory
+
+Flags:
+  -o, --output-dir <path>
+        Output directory for stems
+  --format <format>
+        Output audio format (wav or m4a)
+        (default: "wav")
+  --dry-run
+        Print FFmpeg command without
+        executing (default: "false")
+  -h, --help
+        Print help
+
+Global Flags:
+  --verbose
+        Enable verbose diagnostic
+        logging (default: "false")
+  -q, --quiet
+        Suppress non-error output
+        (default: "false")
+"#
+    assert cli_command_kit.tree_help(interface(), command, .Agent, 40) == r#"ALERT: Agents must read `AGENT=1 engine-stem-cli skill` before using this tool.
+command: engine-stem-cli extract
+summary: Extract 4 stereo stems (vocals, drums, bass, other) via FFmpeg
+usage: engine-stem-cli extract [OPTIONS] <file> [output-dir]
+args:
+  - <file>: Container to split
+  - [output-dir]: Directory; defaults to <input-name>-stems in the working directory
+flags:
+  -o, --output-dir path: Output directory for stems
+  --format string: Output audio format (wav or m4a) (default: "wav")
+  --verbose bool: Enable verbose diagnostic logging (default: "false")
+  --dry-run bool: Print FFmpeg command without executing (default: "false")
+  -q, --quiet bool: Suppress non-error output (default: "false")
+  -h, --help bool: Print help
+"#
+}
+
+priv fn diagnostic(args: Vec<str>) -> str {
+    match (try parse(args)) {
+        .Ok(_) => "accepted",
+        .Err(error) => error.text.clone(),
+    }
+}
+
+test "argument errors are worded as the released CLI words them" {
+    assert diagnostic(["info"]) == r#"error: the following required arguments were not provided:
+  <file>
+
+Usage: engine-stem-cli info <file>
+
+For more information, try '--help'.
+"#
+    assert diagnostic(["bogus"]) == r#"error: unrecognized subcommand 'bogus'
+
+Usage: engine-stem-cli [OPTIONS] [COMMAND]
+
+For more information, try '--help'.
+"#
+    assert diagnostic(["decrpt"]) == r#"error: unrecognized subcommand 'decrpt'
+
+  tip: some similar subcommands exist: 'encrypt', 'decrypt'
+
+Usage: engine-stem-cli [OPTIONS] [COMMAND]
+
+For more information, try '--help'.
+"#
+    assert diagnostic(["info", "--nope"]) == r#"error: unexpected argument '--nope' found
+
+  tip: to pass '--nope' as a value, use '-- --nope'
+
+Usage: engine-stem-cli info [OPTIONS] <file>
+
+For more information, try '--help'.
+"#
+    assert diagnostic(["info", "x", "--verbos"]) == r#"error: unexpected argument '--verbos' found
+
+  tip: a similar argument exists: '--verbose'
+
+Usage: engine-stem-cli info --verbose <file>
+
+For more information, try '--help'.
+"#
+    assert diagnostic(["--json", "info", "x"]) == r#"error: unexpected argument '--json' found
+
+  tip: 'info --json' exists
+
+Usage: engine-stem-cli [OPTIONS] [COMMAND]
+
+For more information, try '--help'.
+"#
+    assert diagnostic(["-v", "-q"]) == r#"error: the argument '--version' cannot be used with one or more of the other specified arguments
+
+Usage: engine-stem-cli [OPTIONS] [COMMAND]
+
+For more information, try '--help'.
+"#
+    assert diagnostic(["completion", "tcsh"]) == r#"error: invalid value 'tcsh' for '<shell>'
+  [possible values: bash, elvish, fish, powershell, zsh]
+
+  tip: a similar value exists: 'zsh'
+
+For more information, try '--help'.
+"#
+    assert diagnostic(["extract", "x", "--format"]) == r#"error: a value is required for '--format <format>' but none was supplied
+
+For more information, try '--help'.
+"#
+    assert diagnostic(["info", "x", "--json=1"]) == r#"error: unexpected value '1' for '--json' found; no more were expected
+
+Usage: engine-stem-cli info --json <file>
+
+For more information, try '--help'.
+"#
+}
+
+test "the version flag, completion, and skill routes are recognized" {
+    assert parse(["-v"])? is .Version
+    assert parse(["-v", "info", "track.m4a"])? is .Version
+    let .Completion { shell } = parse(["completion", "zsh"])? else { assert false; return }
+    assert shell == "zsh"
+    assert completion_script(shell).starts_with("#compdef engine-stem-cli")
+    assert parse(["skill"])? is .Skill
+    let .SkillInstall { directory } = parse(["skill", "install", "skills"])? else { assert false; return }
+    assert directory == "skills"
+    assert skill_instructions().contains("npx skills add alexgorbatchev/engine-stem-cli --skill engine-stem-cli")
+}
+
+test "the verbose sample table names one chunk in the singular" {
+    assert sample_table(12, 1) == "Sample table: 12 samples across 1 chunk"
+    assert sample_table(12, 2) == "Sample table: 12 samples across 2 chunks"
+}
+
+test "the metadata table matches the released layout" {
+    assert metadata_table([("File Size", "1 bytes")], 12) == "============\n Audio Stem Metadata\n------------\n┌───────────┬─────────┐\n│  PROPERTY │  VALUE  │\n├───────────┼─────────┤\n│ File Size │ 1 bytes │\n└───────────┴─────────┘\n============\n"
+}
+
+test "generate accepts its arguments in every documented form" {
+    let result = parse(["--quiet", "generate", "in.m4a", "positional.stems", "-o", "named.stems", "-mnet.onnx", "--bitrate=", "-f", "--verbose"])?
+    let .Generate { path, output, model, bitrate, force, dry_run, quiet, verbose } = result else { assert false; return }
+    assert path == "in.m4a"
+    assert output == "named.stems"
+    assert model == "net.onnx"
+    assert bitrate == ""
+    assert force && quiet && verbose && !dry_run
+    let defaults = parse(["generate", "in.m4a", "--dry-run"])?
+    let .Generate { output, model, bitrate, dry_run, .. } = defaults else { assert false; return }
+    assert output == "" && model == "" && bitrate == "640k" && dry_run
+    assert (try parse(["generate", "in.m4a", "--model="])) is .Err(_)
+    assert (try parse(["generate"])) is .Err(_)
+}
+
+test "generate names its default output as the released CLI does" {
+    let cases = [
+        ("a.b.c", "a.b.stems"), (".hidden", ".hidden.stems"), ("dir/", "dir.stems"), ("x/.", "x.stems"),
+        ("a//b.m4a/", "a//b.stems"), ("a.", "a.stems"), ("...a", "...stems"), ("x/..a", "x/.."),
+        ("..a/", "..stems"), ("..", ".."), (".", "."), ("/", "/"), ("x/..", "x/.."),
+    ]
+    for (input, expected) in cases {
+        assert with_stems_extension(input) == expected
+    }
+}
+
+test "the ONNX Runtime version and log level follow the released CLI" {
+    assert supported_version("1.28.0")
+    assert supported_version("1.32.1")
+    assert !supported_version("1.27.9")
+    assert !supported_version("1")
+    assert !supported_version("1.x")
+    assert log_level("") == 3
+    assert log_level("fatal") == 4
+    assert log_level("verbose") == 0
+}

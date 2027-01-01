@@ -1,59 +1,45 @@
-mod engine_stems 'crates/engine-stems/justfile'
+# engine-stem-cli (Blood)
 
 default:
     @just --list
 
 # Prepare development dependencies
 setup:
-    rustup component add clippy rustfmt llvm-tools-preview
-    command -v cargo-llvm-cov >/dev/null || cargo install --locked cargo-llvm-cov
-    cargo fetch --locked
+    blood --version
+    blood pkg fetch
 
 # Run the CLI in human mode
 run *args:
-    cargo run --package engine-stem-cli --bin engine-stem-cli -- {{ args }}
-
-# Run the CLI in agent-facing mode
-run-ai *args:
-    AGENT=1 cargo run --package engine-stem-cli --bin engine-stem-cli -- {{ args }}
+    blood run -- {{ args }}
 
 # Build the distributable binary into ./bin
 build:
-    cargo build --package engine-stem-cli --release --bin engine-stem-cli
     mkdir -p bin
-    cp target/release/engine-stem-cli bin/engine-stem-cli
+    blood build --release -o bin/engine-stem-cli
 
-[private]
-_fmt-check:
-    cargo fmt --package engine-stem-cli -- --check
+unit *filter:
+    blood test --engine native --guard {{ filter }}
 
-[private]
-_lint:
-    cargo clippy --package engine-stem-cli --all-targets -- -D warnings
-
-[private]
-_test:
+integration:
+    #!/bin/sh
+    set -eu
     mkdir -p .tmp
-    cargo test --package engine-stem-cli --all-targets
+    scratch=$(mktemp -d .tmp/engine-stem.XXXXXX)
+    trap 'rm -rf "$scratch"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    blood build -o "$scratch/engine-stem-cli"
+    sh tests/cli.sh "$scratch/engine-stem-cli"
 
-coverage:
-    mkdir -p .tmp
-    cargo llvm-cov --package engine-stem-cli --exclude-from-report engine-stems --all-targets --fail-under-lines 90
+test: unit integration
 
-check: _fmt-check _lint _test coverage
-    just engine_stems check
+lint:
+    blood lint
 
-test: _test
-    just engine_stems test
-
-lint: _lint
-    just engine_stems lint
-
-fmt:
-    cargo fmt --package engine-stem-cli
-
-fmt-check: _fmt-check
-    just engine_stems fmt-check
+check:
+    blood check
+    blood lint
+    just test
 
 # Remove ignored, reinstallable outputs and expired scratch files
 clean:

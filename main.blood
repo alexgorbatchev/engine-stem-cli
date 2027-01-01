@@ -1,0 +1,213 @@
+namespace engine_stem_cli
+
+
+/// The released CLI version this implementation matches.
+priv const version: str = "v1.2.0"
+
+priv enum Action {
+    Help { command: u64 },
+    Version,
+    Completion { shell: str },
+    Skill,
+    SkillInstall { directory: str },
+    Info { path: str, json: bool },
+    Convert { conversion: Conversion, path: str, output: str, force: bool, quiet: bool, verbose: bool },
+    Extract { path: str, directory: str, format: str, dry_run: bool, quiet: bool, verbose: bool },
+    Generate { path: str, output: str, model: str, bitrate: str, force: bool, dry_run: bool, quiet: bool, verbose: bool },
+}
+
+/// An argument error, already worded as the released CLI words it.
+@derive(Show)
+priv struct ArgumentError {
+    text: str,
+}
+
+priv fn parse(args: [str]) -> Action fails { ArgumentError } {
+    let tree = interface()
+    match cli_command_kit.parse_tree(tree, args) {
+        .Help { command } => .Help { command },
+        .Reject { text } => fail ArgumentError { text: text.clone() },
+        .Run { command, values } => {
+            let quiet = values.contains("quiet")
+            let verbose = values.contains("verbose")
+            let name = if command < tree.commands.len() { tree.commands[command].name.clone() } else { "help" }
+            match name {
+                "completion" => .Completion { shell: (values.lookup("shell") ?? "") },
+                "skill" => .Skill,
+                "install" => .SkillInstall { directory: (values.lookup("dir") ?? "") },
+                _ if values.contains("version") => .Version,
+                "info" => .Info { path: (values.lookup("input") ?? ""), json: values.contains("json") },
+                "decrypt" | "encrypt" => {
+                    let conversion = if name == "decrypt" { Conversion.Decrypt } else { Conversion.Encrypt }
+                    let output = if (values.lookup("output") ?? "") != "" { (values.lookup("output") ?? "") } else { (values.lookup("destination") ?? "") }
+                    .Convert { conversion, path: (values.lookup("input") ?? ""), output, force: values.contains("force"), quiet, verbose }
+                },
+                "generate" => {
+                    let output = if (values.lookup("output") ?? "") != "" { (values.lookup("output") ?? "") } else { (values.lookup("destination") ?? "") }
+                    let model = values.lookup("model") ?? ""
+                    let bitrate = values.lookup("bitrate") ?? "640k"
+                    .Generate { path: (values.lookup("input") ?? ""), output, model, bitrate, force: values.contains("force"), dry_run: values.contains("dry-run"), quiet, verbose }
+                },
+                "extract" => {
+                    let directory = if (values.lookup("output-dir") ?? "") != "" { (values.lookup("output-dir") ?? "") } else { (values.lookup("destination") ?? "") }
+                    let format = values.lookup("format") ?? "wav"
+                    .Extract { path: (values.lookup("input") ?? ""), directory, format, dry_run: values.contains("dry-run"), quiet, verbose }
+                },
+                _ => .Help { command: 0 },
+            }
+        },
+    }
+}
+
+priv fn display_path(path: str) -> str needs { std.sys.Env } {
+    let .Some(home) = std.sys.home_dir() else { return path.clone() }
+    if path == home {
+        return "~"
+    }
+    if path.starts_with("$home/") {
+        return "~${path[home.len()..path.len()]}"
+    }
+    path.clone()
+}
+
+priv fn read_input(path: str) -> Vec<u8> needs { std.sys.Fs } fails { CommandError } {
+    try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => fail CommandError { reason: "reading file ${quoted(path)}: ${os_error(kind)}" },
+    }
+}
+
+priv fn repeated(piece: str, count: u64) -> str {
+    std.text.repeat(piece, count)
+}
+
+/// Centers a heading in a column, putting an odd space on the left as the released table does.
+priv fn centered(text: str, width: u64) -> str {
+    let spare = width - std.text.str_width(text)
+    "${repeated(" ", spare - spare / 2)}$text${repeated(" ", spare / 2)}"
+}
+
+priv fn padded(text: str, width: u64) -> str {
+    "$text${repeated(" ", width - std.text.str_width(text))}"
+}
+
+/// The released CLI's titled two-column table, with rules as wide as `divider`.
+priv fn metadata_table(pairs: Vec<(str, str)>, divider: u64) -> str {
+    let names = std.text.str_width("PROPERTY")
+    let values = std.text.str_width("VALUE")
+    for (name, value) in pairs {
+        if std.text.str_width(name) > names { names = std.text.str_width(name) }
+        for line in value.split("\n") {
+            if std.text.str_width(line) > values { values = std.text.str_width(line) }
+        }
+    }
+    let left = repeated("─", names + 2)
+    let right = repeated("─", values + 2)
+    let heavy = repeated("=", divider)
+    let light = repeated("-", divider)
+    let out = "$heavy\n Audio Stem Metadata\n$light\n┌$left┬$right┐\n"
+    out.push("│ ${centered("PROPERTY", names)} │ ${centered("VALUE", values)} │\n├$left┼$right┤\n")
+    for (name, value) in pairs {
+        let lines = value.split("\n")
+        for at in 0..lines.len() {
+            out.push("│ ${padded(if at == 0 { name } else { "" }, names)} │ ${padded(lines[at], values)} │\n")
+        }
+    }
+    out.push("└$left┴$right┘\n$heavy\n")
+    out
+}
+
+priv fn describe(path: str, metadata: engine_stems_blood.Metadata, json: bool, agent: bool, divider: u64) -> str needs { std.sys.Env } {
+    let (encryption, is_encrypted) = match metadata.encryption {
+        .Clear => ("Decrypted / Standard M4A", "false"),
+        .Encrypted => ("Encrypted (Engine DJ Stems)", "true"),
+        .Undetermined => ("Undetermined", "null"),
+    }
+    if json {
+        return "{\n  \"FileSize\": ${metadata.file_size},\n  \"MdatOffset\": ${metadata.mdat_offset},\n  \"MdatSize\": ${metadata.mdat_size},\n  \"MoovOffset\": ${metadata.moov_offset},\n  \"MoovSize\": ${metadata.moov_size},\n  \"SampleCount\": ${metadata.sample_count},\n  \"ChunkCount\": ${metadata.chunk_count},\n  \"IsEncrypted\": $is_encrypted,\n  \"ChannelCount\": ${metadata.channel_count},\n  \"SampleRate\": ${metadata.sample_rate}\n}\n"
+    }
+
+    let shown_path = display_path(path)
+    let mdat = "${metadata.mdat_offset} (size: ${metadata.mdat_size} bytes)"
+    let moov = "${metadata.moov_offset} (size: ${metadata.moov_size} bytes)"
+    let channels = "${metadata.channel_count} (4 stereo stem pairs)"
+    if agent {
+        return "file:$shown_path\nfile_size:${metadata.file_size} bytes\nmdat_offset:$mdat\nmoov_offset:$moov\nsample_count:${metadata.sample_count}\nchunk_count:${metadata.chunk_count}\nencryption:$encryption\nchannels:$channels\n"
+    }
+    metadata_table([
+        ("File", shown_path),
+        ("File Size", "${metadata.file_size} bytes"),
+        ("mdat Offset", mdat),
+        ("moov Offset", moov),
+        ("Sample Count", "${metadata.sample_count}"),
+        ("Chunk Count", "${metadata.chunk_count}"),
+        ("Encryption", encryption.clone()),
+        ("Channels", channels),
+    ], divider)
+}
+
+/// The width help wraps to: `COLUMNS`, else the terminal's, else zero for unwrapped text.
+priv fn terminal_width() -> u64 needs { std.os.Libc, std.sys.Env } {
+    let requested = try { std.num.parse_u64(std.sys.Env.var("COLUMNS") ?? "")? } catch {
+        std.Malformed { .. } | std.Overflow {} => 0u64,
+    }
+    if requested > 0 { return requested }
+    for descriptor in [1i32, 2i32, 0i32] {
+        let size = try std.os.term_winsize(descriptor)
+        if size is .Ok(found) && found.cols > 0 && found.rows > 0 {
+            return found.cols.to_u64()
+        }
+    }
+    0
+}
+
+priv fn report_error(reason: str, agent: bool) needs { std.sys.Env, std.sys.Stdio } {
+    let prefix = if agent { "ERR:" } else { "[ERROR]" }
+    std.sys.Stdio.eprintln("$prefix ${cli_command_kit.display_message(reason)}")
+}
+
+pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+    let mode = cli_command_kit.mode_from_env()
+    let agent = mode is .Agent
+    let args = std.os.args()
+    try {
+        match parse(args.view_of())? {
+            .Help { command } => std.sys.Stdio.write_out(cli_command_kit.tree_help(interface(), command, mode, terminal_width()))?,
+            .Version => std.sys.Stdio.write_out("$version\n")?,
+            .Completion { shell } => std.sys.Stdio.write_out(completion_script(shell))?,
+            .Skill => std.sys.Stdio.write_out(skill_instructions())?,
+            .SkillInstall { directory } => {
+                std.sys.Stdio.write_out("installed: ${display_path(install_skill(directory)?)}\n")?
+            },
+            .Info { path, json } => {
+                let data = read_input(path)?
+                let metadata = engine_stems_blood.inspect(data.view_of())?
+                let width = terminal_width()
+                let divider = if width > 0 && std.sys.Stdio.is_tty(1) { width } else { 80 }
+                std.sys.Stdio.write_out(describe(path, metadata, json, agent, divider))?
+            },
+            .Convert { conversion, path, output, force, quiet, verbose } => {
+                convert(conversion, path, output, force, Reporter { agent, quiet, verbose })?
+            },
+            .Extract { path, directory, format, dry_run, quiet, verbose } => {
+                extract(path, directory, format, dry_run, Reporter { agent, quiet, verbose })?
+            },
+            .Generate { path, output, model, bitrate, force, dry_run, quiet, verbose } => {
+                let request = Generation { source: path.clone(), output: output.clone(), model: model.clone(), bitrate: bitrate.clone(), force, dry_run }
+                provide { std.Unsafe } {
+                    provide { DynamicLoader, ExecutablePath, OrtCalls } {
+                        generate(request, Reporter { agent, quiet, verbose })?
+                    }
+                }
+            },
+        }
+        0
+    } catch {
+        ArgumentError { text } => {
+            std.sys.Stdio.eprintln(text.trim_end())
+            1
+        },
+        CommandError { reason, exit_code } => { report_error(reason, agent); exit_code },
+        engine_stems_blood.BadContainer { reason } => { report_error(reason, agent); 1 },
+        std.sys.IoError { path, kind } => { report_error("$path: ${os_error(kind)}", agent); 1 },
+    }
+}
