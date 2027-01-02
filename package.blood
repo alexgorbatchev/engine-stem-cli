@@ -1,7 +1,7 @@
 Package {
     name: "engine_stem_cli"
     version: "0.1.0"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     entry: "engine_stem_cli.main"
     caps: [.Clock, .Env, .Fs, .Process, .Stdio]
     // A replaced output file keeps its exact permissions through std's fchmod. `generate --model` loads

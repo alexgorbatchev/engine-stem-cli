@@ -6,7 +6,7 @@ status: current
 
 # engine-stem-cli (Blood)
 
-This Git repository contains the `engine-stem-cli` command-line tool, written in Blood 0.0.28. Container parsing, key recovery, decryption, and encryption live in the standalone [engine-stems-blood](https://github.com/alexgorbatchev/engine-stems-blood) package; argument parsing, command-tree help, and agent mode come from [cli-command-kit-blood](https://github.com/alexgorbatchev/cli-command-kit-blood). The last Go revision is preserved on the `go-legacy` branch.
+This Git repository contains the `engine-stem-cli` command-line tool, written in Blood 0.0.30. Container parsing, key recovery, decryption, and encryption live in the standalone [engine-stems-blood](https://github.com/alexgorbatchev/engine-stems-blood) package; argument parsing, command-tree help, and agent mode come from [cli-command-kit-blood](https://github.com/alexgorbatchev/cli-command-kit-blood). The last Go revision is preserved on the `go-legacy` branch.
 
 ## Development
 

@@ -1,7 +1,7 @@
 > [!WARNING]
 > This repository does not include Engine DJ encryption keys, proprietary Engine DJ source code, or Engine DJ application binaries. The encryption key is extracted at run time from your own local Engine DJ installation. Test fixtures use synthetic key values.
 
-`engine-stem-cli` helps DJs inspect Engine DJ stem containers, decrypt them to multichannel M4A, extract individual stereo parts, and repackage prepared audio. It is written in [Blood](https://github.com/anomalyco/blood) 0.0.28 and uses the [standalone Engine stem library](https://github.com/alexgorbatchev/engine-stems-blood) for containers, key recovery, decryption, and encryption, plus FFmpeg for strict local decoding.
+`engine-stem-cli` helps DJs inspect Engine DJ stem containers, decrypt them to multichannel M4A, extract individual stereo parts, and repackage prepared audio. It is written in [Blood](https://github.com/anomalyco/blood) 0.0.30 and uses the [standalone Engine stem library](https://github.com/alexgorbatchev/engine-stems-blood) for containers, key recovery, decryption, and encryption, plus FFmpeg for strict local decoding.
 
 # What It Does
 
@@ -30,10 +30,10 @@
 
 # Installation
 
-Install Blood 0.0.28 and build the executable, or download a release archive for your platform.
+Install Blood 0.0.30 and build the executable, or download a release archive for your platform.
 
 ```bash
-# Install Blood 0.0.28 (macOS arm64 or Linux x86_64), then:
+# Install Blood 0.0.30 (macOS arm64 or Linux x86_64), then:
 just setup
 just build
 ```
